@@ -1996,6 +1996,9 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
     __ubuf__ uint32_t* const ids_ = ub->workspace.phases.count.dense;
     __ubuf__ uint32_t* const compacted_ = ids_ + 128U;
     __ubuf__ uint32_t* const counts_ = ub->workspace.phases.count.scalar;
+    // Ack owns this independent 32B source; compaction counts use scalar, so
+    // the ack DMA can overlap the Vector map/squeeze/prefix work.
+    __ubuf__ uint32_t* const ack_ = ub->workspace.phases.count.sum_slot;
     __ubuf__ int32_t* const prefix_ = ub->workspace.phases.receiver.prefix;
     __ubuf__ int32_t* const qprefix_ = ub->workspace.phases.receiver.qprefix;
     __gm__ uint8_t* const state_ = st.state_gm + layout_t::kCountLayout.prefixOffset;
@@ -2038,21 +2041,24 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
         Sync<PIPE_V, PIPE_S>();
         if (counts_[0] == 32U) break;
     }
-    // Confirm the private snapshot before using it; receiver 0 waits for all.
-    counts_[0] = 1U;
-    Sync<PIPE_S, PIPE_MTE3>();
-    Store(state_ + ackOffset_ + uint64_t(receiver) * 32U, counts_, 32U);
-    // The same 32B slot is reused for the compacted counts; wait for the ack
-    // DMA to consume it before Scalar overwrites word 0.
-    Sync<PIPE_MTE3, PIPE_S>();
+    // Confirm the private snapshot from the independent ack source; the ack
+    // DMA then overlaps the Vector work below (no MTE3->Scalar wait).
+    Fill(ack_, 1U, 8U);
+    Sync<PIPE_V, PIPE_MTE3>();
+    Store(state_ + ackOffset_ + uint64_t(receiver) * 32U, ack_, 32U);
 
     // Vector decode of all 128 routes, then hardware squeeze of both halves.
     ub::MapCompactRoutes(snapshot_, rank_, localExperts_, ids_);
     ub::CompactValidRecords(ids_, compacted_, counts_);
     Sync<PIPE_V, PIPE_S>();
     const uint32_t countA = counts_[0], countB = counts_[8];
-    // The full 640-entry Q prefix is still required; zero it on Vector.
-    Fill(reinterpret_cast<__ubuf__ uint32_t*>(qprefix_), 0U, uint32_t(experts_));
+    // The same-host BS1 planner no longer consumes UB Q, so each core only
+    // zeroes the 80 entries it publishes; the eight GM fragments still form
+    // the complete 640-entry zero Q. Other modes keep the full zero.
+    const bool localQ = ctx.view.ranks_per_host != 0U &&
+                        ctx.view.num_ranks <= ctx.view.ranks_per_host;
+    if (localQ) Fill(reinterpret_cast<__ubuf__ uint32_t*>(qprefix_), 0U, fragment_);
+    else Fill(reinterpret_cast<__ubuf__ uint32_t*>(qprefix_), 0U, uint32_t(experts_));
     if (countA + countB <= ub::kCompactSourceRecords)
         ub::SparsePrefix640(compacted_, countA, compacted_ + 64U, countB, prefix_, experts_);
     else
@@ -2064,8 +2070,11 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
     Store(ctx.send_counts + start * sizeof(int32_t), prefix_ + start, fragment_ * sizeof(int32_t));
     Store(st.recv_cnt_workspace_gm + start * sizeof(int32_t), prefix_ + start,
           fragment_ * sizeof(int32_t));
+    // Local Q publish reads the 80-entry scratch from its base; the full-Q
+    // modes keep publishing from this core's fragment start.
+    __ubuf__ int32_t* qSource = localQ ? qprefix_ : qprefix_ + start;
     Store(st.recv_cnt_workspace_gm + layout_t::kCountLayout.prefixStride + start * sizeof(int32_t),
-          qprefix_ + start, fragment_ * sizeof(int32_t));
+          qSource, fragment_ * sizeof(int32_t));
 
     if (receiver != 0U) return;
     // Reclaim the shared image only after every private snapshot is confirmed.
@@ -3247,6 +3256,11 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
     // BS1 compact counting already left the complete prefix in this core's UB;
     // only the eight logical receivers it used allocate tasks.
     const bool compact = layout_t::kCompactCountPath && ctx.num_tokens == 1U;
+    // A same-host BS1 packet is already quantized at the source, so the planner
+    // needs no Q pointer and falls back to the plain interleaved row split.
+    const bool single_local = Layout::kSmoothInt8Mode && ctx.num_tokens == 1U &&
+                              view_.ranks_per_host != 0U &&
+                              view_.num_ranks <= view_.ranks_per_host;
 
     // Count UB users are drained; the receiver section reuses that space.
     st.receiver = ctx.core.index - sendCores_;
@@ -3259,10 +3273,15 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
             counts.cntOffset + counts.prefixOffset), 1U, prefixBytes, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, prefixBytes + 0U, math::align(prefixBytes, 32U) + 0U);
     }
     if constexpr (Layout::kSmoothInt8Mode) {
-        qprefix_ = ub->workspace.phases.receiver.qprefix;
-        if (!compact) {
-            asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(qprefix_), reinterpret_cast<__gm__ uint8_t*>(ctx.view.local_ptr() + ctx.window_offset +
-                counts.cntOffset + counts.qPrefixOffset), 1U, prefixBytes, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, prefixBytes + 0U, math::align(prefixBytes, 32U) + 0U);
+        // Same-host BS1 consumes only source-quantized INT8 rows, so Q carries
+        // no work information; leaving the pointer null selects interleaved
+        // planning. Other Smooth calls keep the weighted Q plan.
+        if (!single_local) {
+            qprefix_ = ub->workspace.phases.receiver.qprefix;
+            if (!compact) {
+                asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(qprefix_), reinterpret_cast<__gm__ uint8_t*>(ctx.view.local_ptr() + ctx.window_offset +
+                    counts.cntOffset + counts.qPrefixOffset), 1U, prefixBytes, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, prefixBytes + 0U, math::align(prefixBytes, 32U) + 0U);
+            }
         }
     }
     asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
