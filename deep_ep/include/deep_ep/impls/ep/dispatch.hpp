@@ -2003,19 +2003,22 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
     Load(routes_, ctx.expert_ids, k_ * sizeof(int32_t));
     Sync<PIPE_MTE2, PIPE_S>();
 
-    // Sources publish their route record to every target rank. 56 cores use
-    // physical 8..23; smaller launches stride the same range over all targets.
-    const uint32_t publishCores = cores_ - 8U < world_ ? cores_ - 8U : world_;
-    if (publishCores && core_ >= 8U && core_ < 8U + publishCores) {
-        // Every physical core publishes the same this-rank record to its own
-        // destination(s); the record's source index is the source rank.
+    // 56 cores publish from physical 8..23, one target each. Small launches
+    // (16..23 AIV) keep the original rule of physical cores starting at 0.
+    const uint32_t publishCores = cores_ >= 24U ? world_ : cores_;
+    const uint32_t publishBase = cores_ >= 24U ? 8U : 0U;
+    if (core_ >= publishBase && core_ < publishBase + publishCores) {
+        // Every publishing core writes the same this-rank record to its target;
+        // the record's source index is the source rank.
         Fill(record_, 0U, uint32_t(ub::kCompactRecordBytes) / sizeof(uint32_t));
         Sync<PIPE_V, PIPE_S>();
         for (uint32_t k = 0; k < 8U; ++k) record_[k < 4U ? k : 8U + (k - 4U)] = routes_[k];
-        record_[4U] = 0x3f800000U;
-        record_[12U] = 0x3f800000U;
+        // Compact records use the plain INT32 ready value, not the FP32 bit
+        // pattern of the general count protocol.
+        record_[4U] = 1U;
+        record_[12U] = 1U;
         Sync<PIPE_S, PIPE_MTE3>();
-        const uint32_t publisher = core_ - 8U;
+        const uint32_t publisher = core_ - publishBase;
         for (uint32_t dst = publisher; dst < world_; dst += publishCores)
             Store(ctx.view.peer_ptr(dst) + st.state_offset + layout_t::kCountLayout.prefixOffset +
                       recordsOffset_ + uint64_t(rank_) * ub::kCompactRecordBytes,
@@ -2032,7 +2035,7 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
         if (ub::CompactRoutesReady(snapshot_)) break;
     }
     // Confirm the private snapshot before using it; receiver 0 waits for all.
-    counts_[0] = 0x3f800000U;
+    counts_[0] = 1U;
     Sync<PIPE_S, PIPE_MTE3>();
     Store(state_ + ackOffset_ + uint64_t(receiver) * 32U, counts_, 32U);
     // The same 32B slot is reused for the compacted counts; wait for the ack
@@ -2043,12 +2046,18 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
     ub::CompactValidRecords(ids_, mapped, compacted_, counts_);
     const uint32_t countA = counts_[0], countB = counts_[8];
     for (uint32_t i = 0; i < experts_; ++i) qprefix_[i] = 0;
+    // The compacted groups are produced by Scalar; both prefix forms read them
+    // on Vector, so publish the batch before the loads.
+    Sync<PIPE_S, PIPE_V>();
     if (countA + countB <= ub::kCompactSourceRecords)
         ub::SparsePrefix640(compacted_, countA, compacted_ + 64U, countB, prefix_, experts_);
     else
-        ub::HistogramPrefix640(compacted_, countA, compacted_ + 64U, countB, prefix_, experts_);
+        ub::HistogramPrefix640(compacted_, countA, compacted_ + 64U, countB, prefix_, experts_,
+                               reinterpret_cast<__ubuf__ uint16_t*>(ids_ + 320U), ids_ + 256U);
 
     const uint32_t start = receiver * fragment_;
+    // Sparse leaves the prefix on Vector; Histogram's last write is Scalar.
+    Sync<PIPE_V, PIPE_MTE3>();
     Sync<PIPE_S, PIPE_MTE3>();
     Store(ctx.send_counts + start * sizeof(int32_t), prefix_ + start, fragment_ * sizeof(int32_t));
     Store(st.recv_cnt_workspace_gm + start * sizeof(int32_t), prefix_ + start,
@@ -2063,10 +2072,13 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
         Sync<PIPE_MTE2, PIPE_S>();
         uint32_t ready = 0U;
         for (uint32_t i = 0; i < recvCores_; ++i)
-            ready += snapshot_[i * 8U] == 0x3f800000U ? 1U : 0U;
+            ready += snapshot_[i * 8U] == 1U ? 1U : 0U;
         if (ready == recvCores_) break;
     }
     auto expertCounts = ub->workspace.phases.count.expert_counts;
+    // The sparse form wrote the prefix on Vector; retire it before the Scalar
+    // expert-boundary differences read it.
+    Sync<PIPE_V, PIPE_S>();
     ub::ExpertCounts40(prefix_, expertCounts, localExperts_, world_);
     Fill(snapshot_, 0U, uint32_t((recordsBytes_ + recvCores_ * 32U) / sizeof(uint32_t)));
     Sync<PIPE_V, PIPE_MTE3>();
@@ -3220,7 +3232,9 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
     constexpr uint32_t recvCoreNum_ = uint32_t(Layout::kNumRecvCores);
     constexpr uint32_t experts_ = Layout::kNumExperts;
     constexpr uint32_t kProbeBatch = uint32_t(layout_t::kNumProbeBatch);
-    constexpr uint32_t kReceiverLanes = uint32_t(layout_t::kReceiverLanes);
+    // Lane count depends on the admitted UB budget, so it only exists on the
+    // outer buffer layout; the inner scratch layout cannot compute it.
+    constexpr uint32_t kReceiverLanes = uint32_t(Layout::kReceiverLanes);
     constexpr EpServerDedupDataLayout data_ = layout_t::kData;
     const TransportView& view_ = ctx.view;
     profile::DeviceProfile* profile = ctx.profile;

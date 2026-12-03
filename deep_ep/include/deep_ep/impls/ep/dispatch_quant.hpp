@@ -15,6 +15,14 @@ namespace llquant {
 
 constexpr float kInt8MaxValue = 127.0f;
 
+// The fused multiply + abs-max is the default production path. Set this to 0 to
+// compile the equivalent two-pass path (multiply into work, then standalone
+// abs-max) for numeric comparison; both keep the same product buffer and
+// conversion chain.
+#ifndef DEEPEP_LL_SMOOTH_MUL_ABSMAX_FUSED
+#define DEEPEP_LL_SMOOTH_MUL_ABSMAX_FUSED 1
+#endif
+
 // Fused multiply + abs-max: each 64-lane block multiplies the FP32 token by the
 // expert row, writes the product back to `work` (later narrows still read it)
 // and accumulates |product| in registers; one horizontal reduction follows.
@@ -71,6 +79,50 @@ __simd_vf__ inline void SmoothMulAbsMaxStore(__ubuf__ float* out, __ubuf__ float
     }
 }
 
+// Standalone abs-max over the FP32 product in `work`: full 64-lane blocks
+// accumulate per-lane, one horizontal reduction follows, and a masked tail is
+// reduced separately then merged. Used only when the fused path is disabled.
+__simd_vf__ inline void AbsMaxStore(__ubuf__ float* out, __ubuf__ float* work, uint32_t count)
+{
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    uint32_t oneWord = 1U;
+    const auto one = asc_update_mask_b32(oneWord);
+    const uint32_t fullBlocks = count / 64U;
+    const uint32_t tail = count - fullBlocks * 64U;
+    vector_float total;
+    asc_duplicate_scalar(total, 0.0f, all);
+    for (uint32_t block = 0; block < fullBlocks; ++block) {
+        vector_float input, absolute;
+        asc_loadalign(input, work + block * 64U);
+        asc_abs(absolute, input, all);
+        asc_max(total, total, absolute, all);
+    }
+    if (fullBlocks != 0U) {
+        vector_float reduced;
+        asc_reduce_max(reduced, total, all);
+        if (tail != 0U) {
+            vector_float input, absolute, tailReduced;
+            uint32_t remaining = tail;
+            const auto tailMask = asc_update_mask_b32(remaining);
+            asc_loadalign(input, work + fullBlocks * 64U);
+            asc_abs(absolute, input, tailMask);
+            asc_reduce_max(tailReduced, absolute, tailMask);
+            asc_max(reduced, reduced, tailReduced, one);
+        }
+        asc_storealign(out, reduced, one);
+    } else if (count != 0U) {
+        vector_float input, absolute, tailReduced;
+        uint32_t remaining = count;
+        const auto tailMask = asc_update_mask_b32(remaining);
+        asc_loadalign(input, work);
+        asc_abs(absolute, input, tailMask);
+        asc_reduce_max(tailReduced, absolute, tailMask);
+        asc_storealign(out, tailReduced, one);
+    } else {
+        asc_storealign(out, total, one);
+    }
+}
+
 // View an existing static UB region as an AscendC tensor (no TPipe arena).
 template <class T>
 __aicore__ inline AscendC::LocalTensor<T> View(__ubuf__ uint8_t* address, uint32_t elements)
@@ -101,9 +153,19 @@ __aicore__ inline float QuantizeExpert(__ubuf__ uint8_t* out, __ubuf__ uint8_t* 
     auto half_t = View<half>(half_buf, hidden);
     auto out_i8 = View<int8_t>(out, hidden);
 
+#if DEEPEP_LL_SMOOTH_MUL_ABSMAX_FUSED
     SmoothMulAbsMaxStore(scalar, reinterpret_cast<__ubuf__ float*>(work),
                          reinterpret_cast<__ubuf__ float*>(fp32),
                          reinterpret_cast<__ubuf__ float*>(smooth), hidden);
+#else
+    // Two-pass equivalent: multiply into the shared product buffer, wait for the
+    // Vector multiply, then reduce |product| with the standalone helper.
+    auto fp32_f = View<float>(fp32, hidden);
+    auto smooth_f = View<float>(smooth, hidden);
+    AscendC::Mul(work_f, fp32_f, smooth_f, static_cast<int32_t>(hidden));
+    AscendC::PipeBarrier<PIPE_V>();
+    AbsMaxStore(scalar, reinterpret_cast<__ubuf__ float*>(work), hidden);
+#endif
     asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
     const float maximum = scalar[0];

@@ -280,14 +280,15 @@ constexpr uint32_t kCompactSourceRecords = 16U;
 constexpr uint32_t kCompactRecordBytes = 64U;
 constexpr uint32_t kCompactReadyWord = 4U;
 
-// Both 32B blocks of all sixteen source records must carry ready=1.
+// Both 32B blocks of all sixteen source records must carry the INT32 ready
+// value 1; the FP32 bit pattern belongs to the general count protocol.
 __aicore__ inline bool CompactRoutesReady(const __ubuf__ uint32_t* records)
 {
     constexpr uint32_t words = kCompactRecordBytes / sizeof(uint32_t);
     for (uint32_t source = 0; source < kCompactSourceRecords; ++source) {
         const uint32_t base = source * words;
-        if (records[base + kCompactReadyWord] != 0x3f800000U ||
-            records[base + 8U + kCompactReadyWord] != 0x3f800000U) return false;
+        if (records[base + kCompactReadyWord] != 1U ||
+            records[base + 8U + kCompactReadyWord] != 1U) return false;
     }
     return true;
 }
@@ -331,25 +332,123 @@ __aicore__ inline void CompactValidRecords(const __ubuf__ uint32_t* ids, uint32_
     selectedCounts[8] = countB;
 }
 
-// prefix[i] = number of valid records whose id is <= i. Duplicate ids accumulate
-// once per occurrence. Sparse scatter is used for the small BS1 payload.
-__aicore__ inline void SparsePrefix640(const __ubuf__ uint32_t* groupA, uint32_t countA,
-                                       const __ubuf__ uint32_t* groupB, uint32_t countB,
-                                       __ubuf__ int32_t* prefix, uint32_t experts)
+// Inclusive 64-lane integer prefix over one register: log-step gather adds at
+// distances 1..32; lanes before the interval start do not join each add.
+__simd_vf__ inline void InclusiveScan64(__ubuf__ int32_t* data)
 {
-    for (uint32_t i = 0; i < experts; ++i) prefix[i] = 0;
-    for (uint32_t i = 0; i < countA; ++i) ++prefix[groupA[i]];
-    for (uint32_t i = 0; i < countB; ++i) ++prefix[groupB[i]];
-    for (uint32_t i = 1; i < experts; ++i) prefix[i] += prefix[i - 1U];
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t lanes = asc_arange(0);
+    vector_int32_t value, zero;
+    asc_loadalign(value, data);
+    asc_duplicate_scalar(zero, int32_t(0), all);
+    for (uint32_t distance = 1U; distance < 64U; distance <<= 1U) {
+        vector_int32_t index, shifted, add;
+        asc_add_scalar(index, lanes, -int32_t(distance), all);
+        asc_max_scalar(index, index, int32_t(0), all);
+        asc_gather((vector_uint32_t&)shifted, (vector_uint32_t&)value, (vector_uint32_t&)index);
+        const auto active = asc_ge_scalar(lanes, int32_t(distance), all);
+        asc_select(add, shifted, zero, active);
+        asc_add(value, value, add, all);
+    }
+    asc_storealign(data, value, all);
 }
 
-// Dense 640-bin form for larger BS1 payloads; the output width and
-// expert-major/source-minor order match SparsePrefix640.
-__aicore__ inline void HistogramPrefix640(const __ubuf__ uint32_t* groupA, uint32_t countA,
-                                          const __ubuf__ uint32_t* groupB, uint32_t countB,
-                                          __ubuf__ int32_t* prefix, uint32_t experts)
+// Sparse form: ten independent 64-lane accumulators hold the inclusive prefix
+// endpoints 0..63 ... 576..639. Each valid record is broadcast from the
+// compacted register and adds one to every lane whose endpoint is >= the id.
+// Duplicate ids run the accumulation once per occurrence; no 640-bin histogram
+// and no second prefix scan follow.
+__simd_vf__ inline void SparsePrefix640(__ubuf__ uint32_t* groupA, uint32_t countA,
+                                        __ubuf__ uint32_t* groupB, uint32_t countB,
+                                        __ubuf__ int32_t* prefix, uint32_t experts)
 {
-    SparsePrefix640(groupA, countA, groupB, countB, prefix, experts);
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t lanes = asc_arange(0), oneVec, zeroVec;
+    asc_duplicate_scalar(oneVec, int32_t(1), all);
+    asc_duplicate_scalar(zeroVec, int32_t(0), all);
+    vector_uint32_t idsA, idsB;
+    asc_loadalign(idsA, groupA);
+    asc_loadalign(idsB, groupB);
+    for (uint32_t group = 0; group < experts / 64U; ++group) {
+        vector_int32_t endpoints, accum, cand, index, idMinusOne, inc;
+        vector_bool reached;
+        asc_add_scalar(endpoints, lanes, int32_t(group * 64U), all);
+        asc_duplicate_scalar(accum, int32_t(0), all);
+        for (uint32_t i = 0; i < countA; ++i) {
+            asc_duplicate_scalar(index, int32_t(i), all);
+            asc_gather((vector_uint32_t&)cand, (vector_uint32_t&)idsA, (vector_uint32_t&)index);
+            asc_add_scalar(idMinusOne, cand, int32_t(-1), all);
+            asc_gt(reached, endpoints, idMinusOne, all);
+            asc_select(inc, oneVec, zeroVec, reached);
+            asc_add(accum, accum, inc, all);
+        }
+        for (uint32_t i = 0; i < countB; ++i) {
+            asc_duplicate_scalar(index, int32_t(i), all);
+            asc_gather((vector_uint32_t&)cand, (vector_uint32_t&)idsB, (vector_uint32_t&)index);
+            asc_add_scalar(idMinusOne, cand, int32_t(-1), all);
+            asc_gt(reached, endpoints, idMinusOne, all);
+            asc_select(inc, oneVec, zeroVec, reached);
+            asc_add(accum, accum, inc, all);
+        }
+        asc_storealign(prefix + group * 64U, accum, all);
+    }
+}
+
+// One 64-record interval of the dense form. Clamp every mapped id into bins
+// 1..64; below-range and invalid ids stay in bin 0 and above-range ids fall in
+// the discard bin 65, so only in-interval valid records contribute. `bins`
+// receives one full 128-lane uint16 histogram register.
+__simd_vf__ inline void CompactIntervalHistogram(__ubuf__ uint16_t* bins, __ubuf__ uint32_t* groupA,
+                                                 uint32_t countA, __ubuf__ uint32_t* groupB,
+                                                 uint32_t countB, int32_t offset)
+{
+    const auto all16 = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t counts;
+    asc_duplicate_scalar(counts, static_cast<uint16_t>(0), all16);
+    for (uint32_t half = 0; half < 2U; ++half) {
+        const uint32_t count = half ? countB : countA;
+        __ubuf__ uint32_t* group = half ? groupB : groupA;
+        for (uint32_t i = 0; i < count; i += 64U) {
+            const uint32_t active = count - i < 64U ? count - i : 64U;
+            vector_int32_t ids;
+            asc_loadalign((vector_uint32_t&)ids, group + i);
+            uint32_t words = active;
+            const auto mask32 = asc_update_mask_b32(words);
+            uint32_t bytes = active * 4U;
+            const auto mask8 = asc_update_mask_b8(bytes);
+            asc_max_scalar(ids, ids, offset - 1, mask32);
+            asc_min_scalar(ids, ids, offset + 64, mask32);
+            asc_add_scalar(ids, ids, 1 - offset, mask32);
+            asc_frequency_histogram_bin0(counts, (vector_uint8_t&)ids, mask8);
+        }
+    }
+    asc_storealign(bins, counts, all16);
+}
+
+// Dense form: ten 64-record intervals. Each interval builds the hardware
+// histogram, widens bins 1..64 into 64 INT32 counts, then runs the vector
+// inclusive scan with the previous interval's carry. This never calls the
+// sparse form and keeps expert-major/source-minor prefix order.
+__aicore__ inline void HistogramPrefix640(__ubuf__ uint32_t* groupA, uint32_t countA,
+                                          __ubuf__ uint32_t* groupB, uint32_t countB,
+                                          __ubuf__ int32_t* prefix, uint32_t experts,
+                                          __ubuf__ uint16_t* bins, __ubuf__ int32_t* scan)
+{
+    int32_t carry = 0;
+    for (uint32_t group = 0; group < experts / 64U; ++group) {
+        CompactIntervalHistogram(bins, groupA, countA, groupB, countB, int32_t(group * 64U));
+        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+        asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+        for (uint32_t lane = 0; lane < 64U; ++lane) scan[lane] = int32_t(bins[lane + 1U]);
+        scan[0] += carry;
+        asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID0);
+        asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID0);
+        InclusiveScan64(scan);
+        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+        asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+        for (uint32_t lane = 0; lane < 64U; ++lane) prefix[group * 64U + lane] = scan[lane];
+        carry = scan[63U];
+    }
 }
 
 // 40 INT64 per-expert counts from the expert boundaries of the C prefix.
