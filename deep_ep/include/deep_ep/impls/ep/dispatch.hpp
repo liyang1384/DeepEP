@@ -2076,14 +2076,15 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
         if (ready == recvCores_) break;
     }
     auto expertCounts = ub->workspace.phases.count.expert_counts;
-    // The INT32 difference scratch is an explicit signed view of the free dense
-    // words 256..319; the scan itself stays in registers.
-    ub::ExpertCounts40(prefix_, expertCounts, localExperts_, world_,
-                       reinterpret_cast<__ubuf__ int32_t*>(ids_ + 256U));
+    // Counts are constructed directly on Vector; no Scalar conversion follows.
+    ub::ExpertCounts40(prefix_, expertCounts, localExperts_, world_);
+    // Reusing snapshotUB for the cleanup zero waits for the acknowledgment load.
+    Sync<PIPE_MTE2, PIPE_V>();
     Fill(snapshot_, 0U, uint32_t((recordsBytes_ + recvCores_ * 32U) / sizeof(uint32_t)));
+    // This Vector gate covers both the expert-count construction and the
+    // snapshot zero before either is published.
     Sync<PIPE_V, PIPE_MTE3>();
     Store(state_ + recordsOffset_, snapshot_, uint32_t(recordsBytes_ + recvCores_ * 32U));
-    Sync<PIPE_S, PIPE_MTE3>();
     Store(ctx.expert_token_nums, expertCounts, localExperts_ * sizeof(int64_t));
 }
 

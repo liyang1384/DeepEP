@@ -374,54 +374,65 @@ __simd_vf__ inline void SparsePrefix640(__ubuf__ uint32_t* groupA, uint32_t coun
     }
 }
 
-// Dense form over the original 128 mapped records. Each 64-record interval is
-// counted by the hardware histogram; valid ids land on even bins so a 32-bit
-// mask view yields the INT32 counts directly (no 16-bit scalar expansion). The
-// register inclusive scan with the previous interval's carry then writes the
-// full prefix on Vector, so there is no scalar widen, scan or writeback.
+// Dense form over the original 128 mapped records. The hardware histogram is
+// byte-wise, so bin0 absorbs the three high zero bytes of every INT32 and is
+// excluded. Each 64-record interval is counted in two 32-record halves whose
+// valid ids map to even bins 2..64; a low-half mask on words 1..32 then yields
+// the INT32 counts without a 16-bit expand or a right shift. A register
+// inclusive scan with the previous carry writes the full prefix on Vector.
 __simd_vf__ inline void HistogramPrefix640(__ubuf__ uint32_t* ids, __ubuf__ int32_t* prefix,
                                            uint32_t experts)
 {
     const auto all = asc_create_mask_b32(PAT_ALL);
     const auto all8 = asc_create_mask_b8(PAT_ALL);
     const auto all16 = asc_create_mask_b16(PAT_ALL);
-    vector_int32_t lanes = asc_arange(0), oneVec, zeroVec, end127, index63;
+    vector_int32_t lanes = asc_arange(0), oneVec, zeroVec, index63, lowMask;
     asc_duplicate_scalar(oneVec, int32_t(1), all);
     asc_duplicate_scalar(zeroVec, int32_t(0), all);
-    asc_duplicate_scalar(end127, int32_t(127), all);
     asc_duplicate_scalar(index63, int32_t(63), all);
-    vector_uint32_t lowMask;
-    asc_duplicate_scalar(lowMask, uint32_t(0xFFFFU), all);
+    asc_duplicate_scalar(lowMask, int32_t(0xFFFF), all);
+    // Bins 2..64 occupy the low halves of 32-bit words 1..32 in each half.
+    vector_int32_t wordA, wordB;
+    asc_add_scalar(wordA, lanes, int32_t(1), all);
+    asc_min_scalar(wordA, wordA, int32_t(32), all);
+    asc_add_scalar(wordB, lanes, int32_t(-31), all);
+    asc_max_scalar(wordB, wordB, int32_t(0), all);
+    asc_min_scalar(wordB, wordB, int32_t(32), all);
+    const auto firstHalf = asc_lt_scalar(lanes, int32_t(32), all);
     vector_int32_t carry;
     asc_duplicate_scalar(carry, int32_t(0), all);
     for (uint32_t group = 0; group < experts / 64U; ++group) {
-        vector_uint16_t counts;
-        asc_duplicate_scalar(counts, static_cast<uint16_t>(0), all16);
-        const int32_t offset = int32_t(group * 64U);
+        vector_int32_t value;
+        asc_loadalign((vector_uint32_t&)value, ids);
+        vector_uint16_t countsA, countsB;
+        asc_duplicate_scalar(countsA, static_cast<uint16_t>(0), all16);
+        asc_duplicate_scalar(countsB, static_cast<uint16_t>(0), all16);
         for (uint32_t half = 0; half < 2U; ++half) {
-            // Valid ids map to even bins 0..126; every invalid or out-of-range
-            // record maps to an odd bin (1 or 127) that the low-half mask drops.
+            // In-range half records map to even bins 2..64; lower and invalid
+            // values clamp to odd bin 1, higher ones to odd bin 65.
             vector_int32_t bin;
-            asc_loadalign((vector_uint32_t&)bin, ids + half * 64U);
-            asc_add_scalar(bin, bin, -offset, all);
+            asc_add_scalar(bin, value, -int32_t(group * 64U + half * 32U), all);
             asc_mul_scalar(bin, bin, 2, all);
-            const auto high = asc_ge_scalar(bin, int32_t(128), all);
-            const auto low = asc_lt_scalar(bin, int32_t(0), all);
-            asc_select(bin, end127, bin, high);
-            asc_select(bin, oneVec, bin, low);
-            asc_frequency_histogram_bin0(counts, (vector_uint8_t&)bin, all8);
+            asc_add_scalar(bin, bin, 2, all);
+            asc_max_scalar(bin, bin, int32_t(1), all);
+            asc_min_scalar(bin, bin, int32_t(65), all);
+            if (half == 0U)
+                asc_frequency_histogram_bin0(countsA, (vector_uint8_t&)bin, all8);
+            else
+                asc_frequency_histogram_bin0(countsB, (vector_uint8_t&)bin, all8);
         }
-        // Two adjacent uint16 bins share one 32-bit lane: masking the high half
-        // leaves bins 0,2,...,126 as INT32 counts for offsets 0..63.
-        vector_uint32_t& packed = (vector_uint32_t&)counts;
-        vector_int32_t value, add;
-        asc_and((vector_uint32_t&)value, packed, lowMask, all);
+        vector_int32_t rawA, rawB, lowA, lowB, mixed, add;
+        asc_gather((vector_uint32_t&)rawA, (vector_uint32_t&)countsA, (vector_uint32_t&)wordA);
+        asc_gather((vector_uint32_t&)rawB, (vector_uint32_t&)countsB, (vector_uint32_t&)wordB);
+        asc_and(lowA, rawA, lowMask, all);
+        asc_and(lowB, rawB, lowMask, all);
+        asc_select(mixed, lowA, lowB, firstHalf);
         const auto laneZero = asc_eq_scalar(lanes, int32_t(0), all);
         asc_select(add, carry, zeroVec, laneZero);
-        asc_add(value, value, add, all);
-        InclusiveScanVector(value);
-        asc_storealign(prefix + group * 64U, value, all);
-        asc_gather((vector_uint32_t&)carry, (vector_uint32_t&)value, (vector_uint32_t&)index63);
+        asc_add(mixed, mixed, add, all);
+        InclusiveScanVector(mixed);
+        asc_storealign(prefix + group * 64U, mixed, all);
+        asc_gather((vector_uint32_t&)carry, (vector_uint32_t&)mixed, (vector_uint32_t&)index63);
     }
 }
 
@@ -476,51 +487,66 @@ __aicore__ inline void CompactValidRecords(__ubuf__ uint32_t* ids, uint32_t tota
     CompactGroup64(ids + 64U, compacted + 64U, selectedCounts + 8U);
 }
 
-// 40 INT64 per-expert counts from expert-boundary differences. Boundaries are
-// gathered per 64-record group on Vector; the INT32 differences are written
-// once and then widened to INT64 (high word zero), with no dependent scalar
-// boundary loads.
-__simd_vf__ inline void ExpertBoundaryDiffs(__ubuf__ int32_t* prefix, __ubuf__ int32_t* diffs,
-                                            uint32_t experts)
+// 40 INT64 expert counts. One 64-record prefix group carries four expert
+// endings at lanes 15/31/47/63; each ending differs from the preceding ending
+// (previous group tail for the first). The four INT32 differences and four
+// explicit zero high words form eight UINT32 lanes, stored as one aligned 32B
+// Vector write into the existing expert_counts area. No scalar conversion and
+// no 16-byte-stepped intermediate write remain.
+__simd_vf__ inline void ExpertCountVectors(__ubuf__ int32_t* prefix, __ubuf__ uint32_t* counts,
+                                           uint32_t experts)
 {
     const auto all = asc_create_mask_b32(PAT_ALL);
-    vector_int32_t lanes = asc_arange(0), zero, index63;
-    asc_duplicate_scalar(zero, int32_t(0), all);
+    vector_int32_t lanes = asc_arange(0), oneVec, zeroVec, index63;
+    asc_duplicate_scalar(oneVec, int32_t(1), all);
+    asc_duplicate_scalar(zeroVec, int32_t(0), all);
     asc_duplicate_scalar(index63, int32_t(63), all);
-    vector_int32_t carry;
-    asc_duplicate_scalar(carry, int32_t(0), all);
-    // Boundary offsets inside a group cycle 15,31,47,63; source lanes shift 16.
-    vector_int32_t pick, back;
+    // Expert endings: lane*16+15 clamped to 63 -> lanes 0..3 hold 15/31/47/63.
+    vector_int32_t pick, back, diffIdx, parity;
     asc_mul_scalar(pick, lanes, 16, all);
     asc_add_scalar(pick, pick, 15, all);
     asc_min_scalar(pick, pick, 63, all);
-    asc_add_scalar(back, lanes, int32_t(-16), all);
+    asc_add_scalar(back, lanes, int32_t(-1), all);
     asc_max_scalar(back, back, int32_t(0), all);
-    const auto lane15 = asc_eq_scalar(lanes, int32_t(15), all);
+    // Output word j (0..7) reads diff[j/2] clamped to 3.
+    vector_int32_t add2, add4, add6;
+    asc_select(add2, oneVec, zeroVec, asc_ge_scalar(lanes, int32_t(2), all));
+    asc_select(add4, oneVec, zeroVec, asc_ge_scalar(lanes, int32_t(4), all));
+    asc_select(add6, oneVec, zeroVec, asc_ge_scalar(lanes, int32_t(6), all));
+    asc_duplicate_scalar(diffIdx, int32_t(0), all);
+    asc_add(diffIdx, diffIdx, add2, all);
+    asc_add(diffIdx, diffIdx, add4, all);
+    asc_add(diffIdx, diffIdx, add6, all);
+    asc_min_scalar(diffIdx, diffIdx, int32_t(3), all);
+    asc_and(parity, lanes, oneVec, all);
+    const auto odd = asc_ge_scalar(parity, int32_t(1), all);
+    const auto laneZero = asc_eq_scalar(lanes, int32_t(0), all);
+    vector_int32_t carry;
+    asc_duplicate_scalar(carry, int32_t(0), all);
     for (uint32_t group = 0; group < experts / 64U; ++group) {
-        vector_int32_t value, shifted, previous, neg, diff, picked;
+        vector_int32_t value, endings, previous, neg, diff, packed, words8;
         asc_loadalign(value, prefix + group * 64U);
-        asc_gather((vector_uint32_t&)shifted, (vector_uint32_t&)value, (vector_uint32_t&)back);
-        asc_select(previous, carry, shifted, lane15);
+        asc_gather((vector_uint32_t&)endings, (vector_uint32_t&)value, (vector_uint32_t&)pick);
+        asc_gather((vector_uint32_t&)previous, (vector_uint32_t&)endings, (vector_uint32_t&)back);
+        asc_select(previous, carry, previous, laneZero);
         asc_mul_scalar(neg, previous, int32_t(-1), all);
-        asc_add(diff, value, neg, all);
-        asc_gather((vector_uint32_t&)picked, (vector_uint32_t&)diff, (vector_uint32_t&)pick);
-        uint32_t four = 4U;
-        const auto m4 = asc_update_mask_b32(four);
-        asc_storealign(diffs + group * 4U, picked, m4);
+        asc_add(diff, endings, neg, all);
+        asc_gather((vector_uint32_t&)packed, (vector_uint32_t&)diff, (vector_uint32_t&)diffIdx);
+        asc_select(words8, zeroVec, packed, odd);
+        uint32_t eight = 8U;
+        const auto m8 = asc_update_mask_b32(eight);
+        asc_storealign(counts + group * 8U, (vector_uint32_t&)words8, m8);
         asc_gather((vector_uint32_t&)carry, (vector_uint32_t&)value, (vector_uint32_t&)index63);
     }
 }
 
 __aicore__ inline void ExpertCounts40(__ubuf__ int32_t* prefix, __ubuf__ int64_t* counts,
-                                      uint32_t localExperts, uint32_t sources,
-                                      __ubuf__ int32_t* diffs)
+                                      uint32_t localExperts, uint32_t sources)
 {
-    ExpertBoundaryDiffs(prefix, diffs, localExperts * sources);
-    asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
-    asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
-    for (uint32_t expert = 0; expert < localExperts; ++expert)
-        counts[expert] = int64_t(diffs[expert]);
+    // Same storage: the explicit UINT32 view keeps the UB address space and
+    // writes the low/high halves of the public INT64 results directly.
+    ExpertCountVectors(prefix, reinterpret_cast<__ubuf__ uint32_t*>(counts),
+                       localExperts * sources);
 }
 }
 
