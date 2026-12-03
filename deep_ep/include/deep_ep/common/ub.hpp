@@ -376,10 +376,12 @@ __simd_vf__ inline void SparsePrefix640(__ubuf__ uint32_t* groupA, uint32_t coun
 
 // Dense form over the original 128 mapped records. The hardware histogram is
 // byte-wise, so bin0 absorbs the three high zero bytes of every INT32 and is
-// excluded. Each 64-record interval is counted in two 32-record halves whose
-// valid ids map to even bins 2..64; a low-half mask on words 1..32 then yields
-// the INT32 counts without a 16-bit expand or a right shift. A register
-// inclusive scan with the previous carry writes the full prefix on Vector.
+// excluded. Each 64-record interval is counted in two 32-record id sub-ranges
+// whose valid ids map to even bins 2..64; a low-half mask on words 1..32 then
+// yields the INT32 counts without a 16-bit expand or a right shift. Every id
+// sub-range accumulates BOTH source halves (records 0..63 and 64..127), since
+// the source split and the id split are independent. A register inclusive scan
+// with the previous carry writes the full prefix on Vector.
 __simd_vf__ inline void HistogramPrefix640(__ubuf__ uint32_t* ids, __ubuf__ int32_t* prefix,
                                            uint32_t experts)
 {
@@ -391,7 +393,7 @@ __simd_vf__ inline void HistogramPrefix640(__ubuf__ uint32_t* ids, __ubuf__ int3
     asc_duplicate_scalar(zeroVec, int32_t(0), all);
     asc_duplicate_scalar(index63, int32_t(63), all);
     asc_duplicate_scalar(lowMask, int32_t(0xFFFF), all);
-    // Bins 2..64 occupy the low halves of 32-bit words 1..32 in each half.
+    // Bins 2..64 occupy the low halves of 32-bit words 1..32 in each sub-range.
     vector_int32_t wordA, wordB;
     asc_add_scalar(wordA, lanes, int32_t(1), all);
     asc_min_scalar(wordA, wordA, int32_t(32), all);
@@ -402,28 +404,35 @@ __simd_vf__ inline void HistogramPrefix640(__ubuf__ uint32_t* ids, __ubuf__ int3
     vector_int32_t carry;
     asc_duplicate_scalar(carry, int32_t(0), all);
     for (uint32_t group = 0; group < experts / 64U; ++group) {
-        vector_int32_t value;
-        asc_loadalign((vector_uint32_t&)value, ids);
-        vector_uint16_t countsA, countsB;
-        asc_duplicate_scalar(countsA, static_cast<uint16_t>(0), all16);
-        asc_duplicate_scalar(countsB, static_cast<uint16_t>(0), all16);
-        for (uint32_t half = 0; half < 2U; ++half) {
-            // In-range half records map to even bins 2..64; lower and invalid
-            // values clamp to odd bin 1, higher ones to odd bin 65.
-            vector_int32_t bin;
-            asc_add_scalar(bin, value, -int32_t(group * 64U + half * 32U), all);
-            asc_mul_scalar(bin, bin, 2, all);
-            asc_add_scalar(bin, bin, 2, all);
-            asc_max_scalar(bin, bin, int32_t(1), all);
-            asc_min_scalar(bin, bin, int32_t(65), all);
-            if (half == 0U)
-                asc_frequency_histogram_bin0(countsA, (vector_uint8_t&)bin, all8);
-            else
-                asc_frequency_histogram_bin0(countsB, (vector_uint8_t&)bin, all8);
+        // Source split: records 0..63 are sources 0..7, 64..127 are 8..15.
+        vector_int32_t srcA, srcB;
+        asc_loadalign((vector_uint32_t&)srcA, ids);
+        asc_loadalign((vector_uint32_t&)srcB, ids + 64U);
+        vector_uint16_t countsLow, countsHigh;
+        asc_duplicate_scalar(countsLow, static_cast<uint16_t>(0), all16);
+        asc_duplicate_scalar(countsHigh, static_cast<uint16_t>(0), all16);
+        for (uint32_t sub = 0; sub < 2U; ++sub) {
+            // Id sub-range: low half starts at the group origin, high at +32.
+            const int32_t first = int32_t(group * 64U + sub * 32U);
+            for (uint32_t src = 0; src < 2U; ++src) {
+                // In-range ids map to even bins 2..64; lower and invalid values
+                // clamp to odd bin 1, higher ones to odd bin 65.
+                vector_int32_t bin;
+                if (src == 0U) asc_add_scalar(bin, srcA, -first, all);
+                else asc_add_scalar(bin, srcB, -first, all);
+                asc_mul_scalar(bin, bin, 2, all);
+                asc_add_scalar(bin, bin, 2, all);
+                asc_max_scalar(bin, bin, int32_t(1), all);
+                asc_min_scalar(bin, bin, int32_t(65), all);
+                if (sub == 0U)
+                    asc_frequency_histogram_bin0(countsLow, (vector_uint8_t&)bin, all8);
+                else
+                    asc_frequency_histogram_bin0(countsHigh, (vector_uint8_t&)bin, all8);
+            }
         }
         vector_int32_t rawA, rawB, lowA, lowB, mixed, add;
-        asc_gather((vector_uint32_t&)rawA, (vector_uint32_t&)countsA, (vector_uint32_t&)wordA);
-        asc_gather((vector_uint32_t&)rawB, (vector_uint32_t&)countsB, (vector_uint32_t&)wordB);
+        asc_gather((vector_uint32_t&)rawA, (vector_uint32_t&)countsLow, (vector_uint32_t&)wordA);
+        asc_gather((vector_uint32_t&)rawB, (vector_uint32_t&)countsHigh, (vector_uint32_t&)wordB);
         asc_and(lowA, rawA, lowMask, all);
         asc_and(lowB, rawB, lowMask, all);
         asc_select(mixed, lowA, lowB, firstHalf);
