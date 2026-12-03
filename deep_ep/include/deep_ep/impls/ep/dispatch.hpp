@@ -2614,6 +2614,83 @@ __aicore__ inline void SenderSendWithoutDedup(DispatchContext& ctx, __ubuf__ Lay
     }
 }
 
+// Per-slot BS1 send: with a per-expert Smooth table on one physical host, each
+// of the first TopK send cores owns one route slot of the single token and
+// sends exactly one Direct INT8 packet. Core 0 remains the only writer of the
+// token's SourceMask/SourceWeights even when its own slot is invalid.
+template <class Layout, class XType>
+__aicore__ inline void SenderParallelSingle(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st)
+{
+    using layout_t = typename Layout::layout_t;
+    constexpr uint32_t k_ = Layout::kNumTopk;
+    constexpr uint32_t experts_ = Layout::kNumExperts;
+    constexpr EpServerDedupDataLayout data_ = layout_t::kData;
+    const uint32_t slot = ctx.core.index;
+    st.start = 0U;
+    st.count = 1U;
+    st.work_count = 1U;
+
+    if (ctx.view.is_rdma()) {
+        st.rdma_batch.SetCountRetirement(&ctx.retirement);
+        st.rdma_workspace = ub->buffers.sender.rdma_ws;
+        st.rdma_batch.SetWorkspace(st.rdma_workspace);
+        st.rdma_batch.Init(ctx.view, uint32_t(data_.tokenStride));
+    }
+    st.input[0] = ub->buffers.sender.hidden[0];
+    st.input[1] = ub->buffers.sender.hidden[1];
+    st.out = ub->buffers.sender.wire;
+    st.has_scratch = true;
+
+    // Every slot core needs this token's route row and its weights.
+    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub->workspace.routes),
+        reinterpret_cast<__gm__ uint8_t*>(ctx.expert_ids), 1U, k_ * 4U, 0U, 0U, false,
+        asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, k_ * 4U + 0U, math::align(k_ * 4U, 32U) + 0U);
+    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub->workspace.phases.sender.route_weights),
+        reinterpret_cast<__gm__ uint8_t*>(ctx.expert_scales), 1U, k_ * 4U, 0U, 0U, false,
+        asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, k_ * 4U + 0U, math::align(k_ * 4U, 32U) + 0U);
+    asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
+
+    // One active lane; the packet path fills the wire flags it uses.
+    ub::FillPacketFlags(st.out, uint32_t(data_.blockCount));
+    asc_sync_notify(PIPE_MTE3, PIPE_V, event_t(0));
+    asc_sync_pipe(PIPE_V);
+
+    const uint32_t expert = uint32_t(ub->workspace.routes[slot]);
+    if (expert < experts_)
+        SenderSendPacket<Layout, XType>(ctx, ub, st, 0U, slot, expert,
+                                        SenderCalTokenSendExpertCnt(ub, expert, slot), 0U);
+    st.rdma_batch.SubmitPending();
+    SenderInputOperations<Layout, XType> operations{ctx, ub, st};
+    st.input_reuse.Finish(operations);
+    st.rdma_batch.Flush();
+    asc_sync_wait(PIPE_MTE3, PIPE_V, event_t(0));
+
+    if (slot != 0U) return;
+    // Core 0 alone publishes the token metadata; invalid slots only miss bits.
+    __ubuf__ uint32_t* const sourceMasks_ = ub->workspace.phases.sender.source_masks;
+    __ubuf__ float* const sourceWeights_ = ub->workspace.phases.sender.source_weights;
+    __ubuf__ float* const routeWeights_ = ub->workspace.phases.sender.route_weights;
+    uint32_t mask = 0U;
+    for (uint32_t k = 0; k < k_; ++k) {
+        if (uint32_t(ub->workspace.routes[k]) < experts_) {
+            mask |= 1U << k;
+            sourceWeights_[k] = routeWeights_[k];
+        }
+    }
+    sourceMasks_[0] = mask;
+    asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
+    asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
+    asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(ctx.source_mask),
+        reinterpret_cast<__ubuf__ uint8_t*>(sourceMasks_), 1U, 4U,
+        asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 4U + 0U, math::align(4U, 32U) + 0U);
+    asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(ctx.source_weights),
+        reinterpret_cast<__ubuf__ uint8_t*>(sourceWeights_), 1U, k_ * 4U,
+        asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, k_ * 4U + 0U, math::align(k_ * 4U, 32U) + 0U);
+    asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
+    asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
+}
+
 template <class Layout, class XType>
 __aicore__ inline void SendStage(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st)
 {
@@ -2635,6 +2712,18 @@ __aicore__ inline void SendStage(DispatchContext& ctx, __ubuf__ Layout* ub, Send
     st.start = index * base + (index < remainder ? index : remainder);
     st.work_count = st.count;
     st.full_mesh_first_hop = Group == kNumRanksPerHost && view_.is_rdma();
+    // Per-slot BS1 send for a per-expert Smooth table on one physical host.
+    // Shared Smooth keeps its single-payload reuse path.
+    constexpr bool smooth_ = Layout::kSmoothInt8Mode;
+    constexpr bool shared_ = Layout::kSharedSmoothMode;
+    const bool parallel_single = enableDedup_ && smooth_ && !shared_ &&
+        ctx.num_tokens == 1U && view_.ranks_per_host != 0U &&
+        view_.num_ranks <= view_.ranks_per_host && k_ <= sendCores_;
+    if (parallel_single) {
+        if (ctx.core.index >= k_) return;
+        SenderParallelSingle<Layout, XType>(ctx, ub, st);
+        return;
+    }
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     st.packet_profile = profile;
     st.rdma_batch.SetProfile(profile);
