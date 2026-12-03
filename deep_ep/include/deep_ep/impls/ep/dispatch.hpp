@@ -2043,20 +2043,20 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
     Sync<PIPE_MTE3, PIPE_S>();
 
     const uint32_t mapped = ub::MapCompactRoutes(snapshot_, rank_, experts_, localExperts_, ids_);
+    // MapCompactRoutes fills the 128-entry mapping on Scalar; compaction and
+    // the dense histogram read it on Vector.
+    Sync<PIPE_S, PIPE_V>();
     ub::CompactValidRecords(ids_, mapped, compacted_, counts_);
+    Sync<PIPE_V, PIPE_S>();
     const uint32_t countA = counts_[0], countB = counts_[8];
     for (uint32_t i = 0; i < experts_; ++i) qprefix_[i] = 0;
-    // The compacted groups are produced by Scalar; both prefix forms read them
-    // on Vector, so publish the batch before the loads.
-    Sync<PIPE_S, PIPE_V>();
     if (countA + countB <= ub::kCompactSourceRecords)
         ub::SparsePrefix640(compacted_, countA, compacted_ + 64U, countB, prefix_, experts_);
     else
-        ub::HistogramPrefix640(compacted_, countA, compacted_ + 64U, countB, prefix_, experts_,
-                               reinterpret_cast<__ubuf__ uint16_t*>(ids_ + 320U), ids_ + 256U);
+        ub::HistogramPrefix640(ids_, prefix_, experts_);
 
     const uint32_t start = receiver * fragment_;
-    // Sparse leaves the prefix on Vector; Histogram's last write is Scalar.
+    // Both prefix forms leave the complete prefix on Vector.
     Sync<PIPE_V, PIPE_MTE3>();
     Sync<PIPE_S, PIPE_MTE3>();
     Store(ctx.send_counts + start * sizeof(int32_t), prefix_ + start, fragment_ * sizeof(int32_t));
@@ -2076,10 +2076,10 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
         if (ready == recvCores_) break;
     }
     auto expertCounts = ub->workspace.phases.count.expert_counts;
-    // The sparse form wrote the prefix on Vector; retire it before the Scalar
-    // expert-boundary differences read it.
-    Sync<PIPE_V, PIPE_S>();
-    ub::ExpertCounts40(prefix_, expertCounts, localExperts_, world_);
+    // The INT32 difference scratch is an explicit signed view of the free dense
+    // words 256..319; the scan itself stays in registers.
+    ub::ExpertCounts40(prefix_, expertCounts, localExperts_, world_,
+                       reinterpret_cast<__ubuf__ int32_t*>(ids_ + 256U));
     Fill(snapshot_, 0U, uint32_t((recordsBytes_ + recvCores_ * 32U) / sizeof(uint32_t)));
     Sync<PIPE_V, PIPE_MTE3>();
     Store(state_ + recordsOffset_, snapshot_, uint32_t(recordsBytes_ + recvCores_ * 32U));
