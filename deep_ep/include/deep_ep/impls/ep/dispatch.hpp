@@ -2031,8 +2031,12 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
 
     while (true) {
         Load(snapshot_, state_ + recordsOffset_, uint32_t(recordsBytes_));
-        Sync<PIPE_MTE2, PIPE_S>();
-        if (ub::CompactRoutesReady(snapshot_)) break;
+        // Vector counts the 32 independent ready words; Scalar only reads the
+        // final count, so a partial snapshot never starts a prefix.
+        Sync<PIPE_MTE2, PIPE_V>();
+        ub::CompactReadyCount(snapshot_, counts_);
+        Sync<PIPE_V, PIPE_S>();
+        if (counts_[0] == 32U) break;
     }
     // Confirm the private snapshot before using it; receiver 0 waits for all.
     counts_[0] = 1U;
@@ -2042,23 +2046,21 @@ __aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* 
     // DMA to consume it before Scalar overwrites word 0.
     Sync<PIPE_MTE3, PIPE_S>();
 
-    const uint32_t mapped = ub::MapCompactRoutes(snapshot_, rank_, experts_, localExperts_, ids_);
-    // MapCompactRoutes fills the 128-entry mapping on Scalar; compaction and
-    // the dense histogram read it on Vector.
-    Sync<PIPE_S, PIPE_V>();
-    ub::CompactValidRecords(ids_, mapped, compacted_, counts_);
+    // Vector decode of all 128 routes, then hardware squeeze of both halves.
+    ub::MapCompactRoutes(snapshot_, rank_, localExperts_, ids_);
+    ub::CompactValidRecords(ids_, compacted_, counts_);
     Sync<PIPE_V, PIPE_S>();
     const uint32_t countA = counts_[0], countB = counts_[8];
-    for (uint32_t i = 0; i < experts_; ++i) qprefix_[i] = 0;
+    // The full 640-entry Q prefix is still required; zero it on Vector.
+    Fill(reinterpret_cast<__ubuf__ uint32_t*>(qprefix_), 0U, uint32_t(experts_));
     if (countA + countB <= ub::kCompactSourceRecords)
         ub::SparsePrefix640(compacted_, countA, compacted_ + 64U, countB, prefix_, experts_);
     else
         ub::HistogramPrefix640(ids_, prefix_, experts_);
 
     const uint32_t start = receiver * fragment_;
-    // Both prefix forms leave the complete prefix on Vector.
+    // C prefix, Q zero and the histogram/sparse output all leave on Vector.
     Sync<PIPE_V, PIPE_MTE3>();
-    Sync<PIPE_S, PIPE_MTE3>();
     Store(ctx.send_counts + start * sizeof(int32_t), prefix_ + start, fragment_ * sizeof(int32_t));
     Store(st.recv_cnt_workspace_gm + start * sizeof(int32_t), prefix_ + start,
           fragment_ * sizeof(int32_t));

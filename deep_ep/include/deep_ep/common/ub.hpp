@@ -280,39 +280,80 @@ constexpr uint32_t kCompactSourceRecords = 16U;
 constexpr uint32_t kCompactRecordBytes = 64U;
 constexpr uint32_t kCompactReadyWord = 4U;
 
-// Both 32B blocks of all sixteen source records must carry the INT32 ready
-// value 1; the FP32 bit pattern belongs to the general count protocol.
-__aicore__ inline bool CompactRoutesReady(const __ubuf__ uint32_t* records)
+// Count how many of the 32 independent ready words (16 sources x two 32B
+// blocks) equal the INT32 value 1. Four 256B snapshot loads gather eight ready
+// words each, compare exactly and reduce to one count written to `out` lane 0;
+// Scalar then decides whether the snapshot is complete.
+__simd_vf__ inline void CompactReadyCount(__ubuf__ uint32_t* records, __ubuf__ uint32_t* out)
 {
-    constexpr uint32_t words = kCompactRecordBytes / sizeof(uint32_t);
-    for (uint32_t source = 0; source < kCompactSourceRecords; ++source) {
-        const uint32_t base = source * words;
-        if (records[base + kCompactReadyWord] != 1U ||
-            records[base + 8U + kCompactReadyWord] != 1U) return false;
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t lanes = asc_arange(0), index;
+    asc_mul_scalar(index, lanes, 8, all);
+    asc_add_scalar(index, index, 4, all);
+    asc_min_scalar(index, index, 60, all);
+    const auto activeEight = asc_lt_scalar(lanes, int32_t(8), all);
+    vector_uint32_t total, part, matches;
+    asc_duplicate_scalar(total, 0U, all);
+    for (uint32_t chunk = 0; chunk < 4U; ++chunk) {
+        vector_uint32_t words;
+        vector_int32_t ready;
+        asc_loadalign(words, records + chunk * 64U);
+        asc_gather((vector_uint32_t&)ready, words, (vector_uint32_t&)index);
+        const auto equal = asc_and(asc_eq_scalar(ready, int32_t(1), all), activeEight, all);
+        asc_duplicate_scalar(matches, 0U, all);
+        asc_duplicate_scalar_merge(matches, 1U, equal);
+        asc_reduce_sum(part, matches, all);
+        asc_add(total, total, part, all);
     }
-    return true;
+    uint32_t oneWord = 1U;
+    const auto one = asc_update_mask_b32(oneWord);
+    asc_storealign(out, total, one);
 }
 
-// Map 16x8 routes to expert-major record ids (localExpert*16 + source). Routes
-// outside this rank become UINT32_MAX; duplicate routes are preserved.
-__aicore__ inline uint32_t MapCompactRoutes(const __ubuf__ uint32_t* records, uint32_t rank,
-                                            uint32_t experts, uint32_t localExperts,
-                                            __ubuf__ uint32_t* ids)
+// Decode 16x8 routes to expert-major record ids (localExpert*16 + source) on
+// Vector. Each 256B chunk covers four sources; a gather takes the 32 route
+// words into lanes 0..31, the rank's expert window is checked in registers and
+// the 32 results are stored as one masked write. Invalid routes become -1.
+__simd_vf__ inline void MapCompactRoutes(__ubuf__ uint32_t* records, uint32_t rank,
+                                         uint32_t localExperts, __ubuf__ uint32_t* ids)
 {
-    constexpr uint32_t words = kCompactRecordBytes / sizeof(uint32_t);
-    uint32_t total = 0U;
-    for (uint32_t source = 0; source < kCompactSourceRecords; ++source) {
-        const uint32_t base = source * words;
-        for (uint32_t k = 0; k < 8U; ++k) {
-            const uint32_t word = k < 4U ? base + k : base + 8U + (k - 4U);
-            const uint32_t expert = records[word];
-            uint32_t id = UINT32_MAX;
-            if (expert < experts && expert / localExperts == rank)
-                id = (expert % localExperts) * kCompactSourceRecords + source;
-            ids[total++] = id;
-        }
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t lanes = asc_arange(0), oneVec, zeroVec, seven, group, inner, index, tmp, minusOne;
+    asc_duplicate_scalar(oneVec, int32_t(1), all);
+    asc_duplicate_scalar(zeroVec, int32_t(0), all);
+    asc_duplicate_scalar(seven, int32_t(7), all);
+    asc_mul_scalar(minusOne, oneVec, int32_t(-1), all);
+    // group = lane / 8 for lanes 0..31; inner = lane % 8.
+    asc_select(group, oneVec, zeroVec, asc_ge_scalar(lanes, int32_t(8), all));
+    asc_select(tmp, oneVec, zeroVec, asc_ge_scalar(lanes, int32_t(16), all));
+    asc_add(group, group, tmp, all);
+    asc_select(tmp, oneVec, zeroVec, asc_ge_scalar(lanes, int32_t(24), all));
+    asc_add(group, group, tmp, all);
+    asc_and(inner, lanes, seven, all);
+    // Route word = group*16 + inner + (inner >= 4 ? 4 : 0).
+    asc_mul_scalar(index, group, 16, all);
+    asc_add(index, index, inner, all);
+    asc_select(tmp, oneVec, zeroVec, asc_ge_scalar(inner, int32_t(4), all));
+    asc_mul_scalar(tmp, tmp, int32_t(4), all);
+    asc_add(index, index, tmp, all);
+    asc_min_scalar(index, index, int32_t(63), all);
+    const int32_t lower = int32_t(rank * localExperts);
+    const int32_t upper = lower + int32_t(localExperts);
+    for (uint32_t chunk = 0; chunk < 4U; ++chunk) {
+        vector_int32_t words, expert, local, record, mapped;
+        asc_loadalign((vector_uint32_t&)words, records + chunk * 64U);
+        asc_gather((vector_uint32_t&)expert, (vector_uint32_t&)words, (vector_uint32_t&)index);
+        const auto inRange = asc_and(asc_ge_scalar(expert, lower, all),
+                                     asc_lt_scalar(expert, upper, all), all);
+        asc_add_scalar(local, expert, -lower, all);
+        asc_mul_scalar(record, local, 16, all);
+        asc_add_scalar(record, record, int32_t(chunk * 4U), all);
+        asc_add(record, record, group, all);
+        asc_select(mapped, record, minusOne, inRange);
+        uint32_t active = 32U;
+        const auto m32 = asc_update_mask_b32(active);
+        asc_storealign(ids + chunk * 32U, (vector_uint32_t&)mapped, m32);
     }
-    return total;
 }
 
 // Inclusive 64-lane integer prefix inside one register: log-step gather adds at
@@ -333,11 +374,65 @@ __simd_callee__ inline void InclusiveScanVector(vector_int32_t& value)
     }
 }
 
-// Sparse form: ten independent 64-lane accumulators hold the inclusive prefix
-// endpoints 0..63 ... 576..639. Each valid record is broadcast from the
-// compacted register and adds one to every lane whose endpoint is >= the id.
-// Duplicate ids run the accumulation once per occurrence; no 640-bin histogram
-// and no second prefix scan follow.
+// One valid record: add one to each of the ten endpoint groups whose lane
+// endpoint is >= the record id. The id is broadcast once by the caller.
+__simd_callee__ inline void SparseAddRecord(vector_int32_t& a0, vector_int32_t& a1,
+                                            vector_int32_t& a2, vector_int32_t& a3,
+                                            vector_int32_t& a4, vector_int32_t& a5,
+                                            vector_int32_t& a6, vector_int32_t& a7,
+                                            vector_int32_t& a8, vector_int32_t& a9,
+                                            vector_int32_t idMinusOne, vector_int32_t lanes,
+                                            vector_int32_t oneVec, vector_int32_t zeroVec,
+                                            vector_bool all)
+{
+    vector_bool reached;
+    vector_int32_t ep, inc;
+    asc_add_scalar(ep, lanes, int32_t(0), all);
+    asc_gt(reached, ep, idMinusOne, all);
+    asc_select(inc, oneVec, zeroVec, reached);
+    asc_add(a0, a0, inc, all);
+    asc_add_scalar(ep, lanes, int32_t(64), all);
+    asc_gt(reached, ep, idMinusOne, all);
+    asc_select(inc, oneVec, zeroVec, reached);
+    asc_add(a1, a1, inc, all);
+    asc_add_scalar(ep, lanes, int32_t(128), all);
+    asc_gt(reached, ep, idMinusOne, all);
+    asc_select(inc, oneVec, zeroVec, reached);
+    asc_add(a2, a2, inc, all);
+    asc_add_scalar(ep, lanes, int32_t(192), all);
+    asc_gt(reached, ep, idMinusOne, all);
+    asc_select(inc, oneVec, zeroVec, reached);
+    asc_add(a3, a3, inc, all);
+    asc_add_scalar(ep, lanes, int32_t(256), all);
+    asc_gt(reached, ep, idMinusOne, all);
+    asc_select(inc, oneVec, zeroVec, reached);
+    asc_add(a4, a4, inc, all);
+    asc_add_scalar(ep, lanes, int32_t(320), all);
+    asc_gt(reached, ep, idMinusOne, all);
+    asc_select(inc, oneVec, zeroVec, reached);
+    asc_add(a5, a5, inc, all);
+    asc_add_scalar(ep, lanes, int32_t(384), all);
+    asc_gt(reached, ep, idMinusOne, all);
+    asc_select(inc, oneVec, zeroVec, reached);
+    asc_add(a6, a6, inc, all);
+    asc_add_scalar(ep, lanes, int32_t(448), all);
+    asc_gt(reached, ep, idMinusOne, all);
+    asc_select(inc, oneVec, zeroVec, reached);
+    asc_add(a7, a7, inc, all);
+    asc_add_scalar(ep, lanes, int32_t(512), all);
+    asc_gt(reached, ep, idMinusOne, all);
+    asc_select(inc, oneVec, zeroVec, reached);
+    asc_add(a8, a8, inc, all);
+    asc_add_scalar(ep, lanes, int32_t(576), all);
+    asc_gt(reached, ep, idMinusOne, all);
+    asc_select(inc, oneVec, zeroVec, reached);
+    asc_add(a9, a9, inc, all);
+}
+
+// Sparse form: ten independent 64-lane accumulators hold endpoints 0..63 ...
+// 576..639. Each valid record is broadcast once and updates all ten groups;
+// duplicate ids are processed per occurrence. The ten registers are written
+// out as the complete 640-entry inclusive prefix.
 __simd_vf__ inline void SparsePrefix640(__ubuf__ uint32_t* groupA, uint32_t countA,
                                         __ubuf__ uint32_t* groupB, uint32_t countB,
                                         __ubuf__ int32_t* prefix, uint32_t experts)
@@ -346,32 +441,44 @@ __simd_vf__ inline void SparsePrefix640(__ubuf__ uint32_t* groupA, uint32_t coun
     vector_int32_t lanes = asc_arange(0), oneVec, zeroVec;
     asc_duplicate_scalar(oneVec, int32_t(1), all);
     asc_duplicate_scalar(zeroVec, int32_t(0), all);
+    vector_int32_t a0, a1, a2, a3, a4, a5, a6, a7, a8, a9;
+    asc_duplicate_scalar(a0, int32_t(0), all);
+    asc_duplicate_scalar(a1, int32_t(0), all);
+    asc_duplicate_scalar(a2, int32_t(0), all);
+    asc_duplicate_scalar(a3, int32_t(0), all);
+    asc_duplicate_scalar(a4, int32_t(0), all);
+    asc_duplicate_scalar(a5, int32_t(0), all);
+    asc_duplicate_scalar(a6, int32_t(0), all);
+    asc_duplicate_scalar(a7, int32_t(0), all);
+    asc_duplicate_scalar(a8, int32_t(0), all);
+    asc_duplicate_scalar(a9, int32_t(0), all);
     vector_uint32_t idsA, idsB;
     asc_loadalign(idsA, groupA);
     asc_loadalign(idsB, groupB);
-    for (uint32_t group = 0; group < experts / 64U; ++group) {
-        vector_int32_t endpoints, accum, cand, index, idMinusOne, inc;
-        vector_bool reached;
-        asc_add_scalar(endpoints, lanes, int32_t(group * 64U), all);
-        asc_duplicate_scalar(accum, int32_t(0), all);
-        for (uint32_t i = 0; i < countA; ++i) {
-            asc_duplicate_scalar(index, int32_t(i), all);
-            asc_gather((vector_uint32_t&)cand, (vector_uint32_t&)idsA, (vector_uint32_t&)index);
-            asc_add_scalar(idMinusOne, cand, int32_t(-1), all);
-            asc_gt(reached, endpoints, idMinusOne, all);
-            asc_select(inc, oneVec, zeroVec, reached);
-            asc_add(accum, accum, inc, all);
-        }
-        for (uint32_t i = 0; i < countB; ++i) {
-            asc_duplicate_scalar(index, int32_t(i), all);
-            asc_gather((vector_uint32_t&)cand, (vector_uint32_t&)idsB, (vector_uint32_t&)index);
-            asc_add_scalar(idMinusOne, cand, int32_t(-1), all);
-            asc_gt(reached, endpoints, idMinusOne, all);
-            asc_select(inc, oneVec, zeroVec, reached);
-            asc_add(accum, accum, inc, all);
-        }
-        asc_storealign(prefix + group * 64U, accum, all);
+    vector_int32_t index, cand, idMinusOne;
+    for (uint32_t i = 0; i < countA; ++i) {
+        asc_duplicate_scalar(index, int32_t(i), all);
+        asc_gather((vector_uint32_t&)cand, (vector_uint32_t&)idsA, (vector_uint32_t&)index);
+        asc_add_scalar(idMinusOne, cand, int32_t(-1), all);
+        SparseAddRecord(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, idMinusOne, lanes, oneVec, zeroVec, all);
     }
+    for (uint32_t i = 0; i < countB; ++i) {
+        asc_duplicate_scalar(index, int32_t(i), all);
+        asc_gather((vector_uint32_t&)cand, (vector_uint32_t&)idsB, (vector_uint32_t&)index);
+        asc_add_scalar(idMinusOne, cand, int32_t(-1), all);
+        SparseAddRecord(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, idMinusOne, lanes, oneVec, zeroVec, all);
+    }
+    asc_storealign(prefix, a0, all);
+    asc_storealign(prefix + 64U, a1, all);
+    asc_storealign(prefix + 128U, a2, all);
+    asc_storealign(prefix + 192U, a3, all);
+    asc_storealign(prefix + 256U, a4, all);
+    asc_storealign(prefix + 320U, a5, all);
+    asc_storealign(prefix + 384U, a6, all);
+    asc_storealign(prefix + 448U, a7, all);
+    asc_storealign(prefix + 512U, a8, all);
+    asc_storealign(prefix + 576U, a9, all);
+    (void)experts;
 }
 
 // Dense form over the original 128 mapped records. The hardware histogram is
@@ -445,53 +552,31 @@ __simd_vf__ inline void HistogramPrefix640(__ubuf__ uint32_t* ids, __ubuf__ int3
     }
 }
 
-// Stable vector compaction of one 64-lane group. Valid ids are 0..639 and the
-// mapped invalid sentinel is UINT32_MAX (negative as INT32). The compacted ids
-// keep source order; the valid count is written as one INT32 word. No scatter
-// exists, so each source lane is broadcast once and stored at its rank slot.
+// Stable compaction of one 64-lane group with the hardware squeeze: valid ids
+// (0..639) keep source order in the low lanes, invalid sentinels (-1) are
+// dropped and the tail is zero-filled. The valid count comes from the integer
+// mask reduction and is written as one UINT32 word.
 __simd_vf__ inline void CompactGroup64(__ubuf__ uint32_t* ids, __ubuf__ uint32_t* out,
                                        __ubuf__ uint32_t* countOut)
 {
     const auto all = asc_create_mask_b32(PAT_ALL);
-    vector_int32_t lanes = asc_arange(0), oneVec, zeroVec, index63;
-    asc_duplicate_scalar(oneVec, int32_t(1), all);
-    asc_duplicate_scalar(zeroVec, int32_t(0), all);
-    asc_duplicate_scalar(index63, int32_t(63), all);
-    vector_uint32_t raw;
-    asc_loadalign(raw, ids);
-    vector_int32_t& value = (vector_int32_t&)raw;
+    vector_int32_t value, packed;
+    asc_loadalign((vector_uint32_t&)value, ids);
     const auto valid = asc_ge_scalar(value, int32_t(0), all);
-    vector_int32_t pos;
-    asc_select(pos, oneVec, zeroVec, valid);
-    InclusiveScanVector(pos);
-    vector_int32_t packed;
-    asc_duplicate_scalar(packed, int32_t(0), all);
-    for (uint32_t i = 0; i < 64U; ++i) {
-        vector_int32_t index, idBroadcast, dest;
-        vector_bool match, usable;
-        asc_duplicate_scalar(index, int32_t(i), all);
-        asc_gather((vector_uint32_t&)idBroadcast, (vector_uint32_t&)value, (vector_uint32_t&)index);
-        asc_gather((vector_uint32_t&)dest, (vector_uint32_t&)pos, (vector_uint32_t&)index);
-        asc_add_scalar(dest, dest, int32_t(-1), all);
-        asc_eq(match, lanes, dest, all);
-        // Invalid lanes repeat the previous rank, so only a valid source lane
-        // may write; the dest >= 0 test keeps the pre-first-record rank out.
-        usable = asc_and(match, asc_ge_scalar(idBroadcast, int32_t(0), all), all);
-        usable = asc_and(usable, asc_ge_scalar(dest, int32_t(0), all), all);
-        asc_select(packed, idBroadcast, packed, usable);
-    }
+    asc_squeeze(packed, value, valid);
     asc_storealign(out, (vector_uint32_t&)packed, all);
-    vector_int32_t countVec;
-    asc_gather((vector_uint32_t&)countVec, (vector_uint32_t&)pos, (vector_uint32_t&)index63);
+    vector_uint32_t matches, part;
+    asc_duplicate_scalar(matches, 0U, all);
+    asc_duplicate_scalar_merge(matches, 1U, valid);
+    asc_reduce_sum(part, matches, all);
     uint32_t oneWord = 1U;
     const auto one = asc_update_mask_b32(oneWord);
-    asc_storealign(countOut, (vector_uint32_t&)countVec, one);
+    asc_storealign(countOut, part, one);
 }
 
-__aicore__ inline void CompactValidRecords(__ubuf__ uint32_t* ids, uint32_t total,
+__aicore__ inline void CompactValidRecords(__ubuf__ uint32_t* ids,
                                            __ubuf__ uint32_t* compacted, __ubuf__ uint32_t* selectedCounts)
 {
-    (void)total;  // compact mode always maps 16 sources x 8 routes
     CompactGroup64(ids, compacted, selectedCounts);
     CompactGroup64(ids + 64U, compacted + 64U, selectedCounts + 8U);
 }
