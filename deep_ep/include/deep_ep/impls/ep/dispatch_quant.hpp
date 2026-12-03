@@ -18,8 +18,10 @@ constexpr float kInt8MaxValue = 127.0f;
 // Fused multiply + abs-max: each 64-lane block multiplies the FP32 token by the
 // expert row, writes the product back to `work` (later narrows still read it)
 // and accumulates |product| in registers; one horizontal reduction follows.
-__simd_vf__ inline void SmoothMulAbsMaxStore(__ubuf__ float* work, __ubuf__ float* token,
-                                             __ubuf__ float* smooth, __ubuf__ float* out, uint32_t count)
+// Parameter order is fixed: scalar result slot, product work, unsmoothed FP32
+// token, Smooth row, element count.
+__simd_vf__ inline void SmoothMulAbsMaxStore(__ubuf__ float* out, __ubuf__ float* work,
+                                             __ubuf__ float* token, __ubuf__ float* smooth, uint32_t count)
 {
     const auto all = asc_create_mask_b32(PAT_ALL);
     uint32_t oneWord = 1U;
@@ -99,8 +101,9 @@ __aicore__ inline float QuantizeExpert(__ubuf__ uint8_t* out, __ubuf__ uint8_t* 
     auto half_t = View<half>(half_buf, hidden);
     auto out_i8 = View<int8_t>(out, hidden);
 
-    SmoothMulAbsMaxStore(reinterpret_cast<__ubuf__ float*>(work), reinterpret_cast<__ubuf__ float*>(fp32),
-                         reinterpret_cast<__ubuf__ float*>(smooth), scalar, hidden);
+    SmoothMulAbsMaxStore(scalar, reinterpret_cast<__ubuf__ float*>(work),
+                         reinterpret_cast<__ubuf__ float*>(fp32),
+                         reinterpret_cast<__ubuf__ float*>(smooth), hidden);
     asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
     const float maximum = scalar[0];

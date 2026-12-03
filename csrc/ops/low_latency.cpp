@@ -192,8 +192,10 @@ void bind_low_latency(py::module_& module)
         const auto cfg = query_ll_core_config();
         py::dict result;
         result["platform_aiv"] = cfg.platform; result["available_aiv"] = cfg.available;
-        result["active_aiv"] = cfg.active; result["send_cores"] = cfg.active / 2U;
-        result["recv_cores"] = cfg.active / 2U; result["device"] = cfg.device;
+        result["active_aiv"] = cfg.active;
+        result["send_cores"] = deep_ep::LlDispatchSendCores(cfg.active);
+        result["recv_cores"] = deep_ep::LlDispatchRecvCores(cfg.active);
+        result["device"] = cfg.device;
         result["runtime_device_queried"] = cfg.device >= 0;
         result["control_capacity_aiv"] = cfg.device >= 0 ? deep_ep::jit_num_vec_cores() : 0;
         return result;
@@ -422,8 +424,28 @@ void bind_low_latency(py::module_& module)
         void* source_mask_out = get("source_mask", {capacity}, "int32");
         void* source_weights_out = get("source_weights", {capacity, k}, "float32");
         // The smooth table rides in the input-scales slot: BF16 input has no
-        // per-token scales of its own, and the device reads it as [E, H] FP32.
-        void* smooth_ptr = smooth_int8 ? tensor(smooth, {e, h}, "float32") : nullptr;
+        // per-token scales of its own. [E, H] uses one row per expert; [1, H]
+        // shares row 0 across every expert and reuses one quantized payload.
+        // Native entry revalidates dtype, contiguity, NPU device and same-device
+        // because Python validation can be bypassed.
+        bool shared_smooth = false;
+        void* smooth_ptr = nullptr;
+        if (smooth_int8) {
+            auto torch = py::module_::import("torch");
+            if (!torch.attr("is_tensor")(smooth).cast<bool>())
+                throw std::invalid_argument("Smooth INT8 dispatch requires a tensor smooth table");
+            auto obj = py::reinterpret_borrow<py::object>(smooth);
+            const auto shape = obj.attr("shape").cast<Shape>();
+            shared_smooth = shape == Shape{1, h};
+            if (!shared_smooth && shape != Shape{e, h})
+                throw std::invalid_argument("Smooth INT8 dispatch requires a [1, H] or [E, H] FP32 table");
+            if (!obj.attr("is_contiguous")().cast<bool>() || !obj.attr("dtype").is(torch.attr("float32")))
+                throw std::invalid_argument("Smooth INT8 dispatch requires a contiguous FP32 table");
+            if (obj.attr("device").attr("type").cast<std::string>() != "npu" ||
+                !obj.attr("device").attr("__eq__")(tensors["input"].attr("device")).cast<bool>())
+                throw std::invalid_argument("Smooth INT8 dispatch requires the table on the input NPU");
+            smooth_ptr = reinterpret_cast<uint8_t*>(obj.attr("data_ptr")().cast<uintptr_t>());
+        }
         void* input_scales = smooth_int8 ? smooth_ptr
                                           : (fp8 ? get("scales", {b, (h + 127) / 128}, scale_dtype) : nullptr);
         void* profile_out = reference_profile(tensors, cores);
@@ -443,7 +465,7 @@ void bind_low_latency(py::module_& module)
             int64_t(session.capacity()), shmemx_get_ffts_config(),
             session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
             int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),
-            int(group), fp8, smooth_int8, dedup, session.ll_rdma(),
+            int(group), fp8, smooth_int8, dedup, session.ll_rdma(), shared_smooth,
             reinterpret_cast<void*>(stream_address));
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,

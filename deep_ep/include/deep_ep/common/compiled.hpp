@@ -24,6 +24,17 @@ constexpr __aicore__ __forceinline__ bool LlTilingKeyValid(uint32_t world, uint8
 constexpr __aicore__ __forceinline__ bool LlSameHost(uint32_t rank, uint32_t peer, uint32_t ranksPerHost = kNumRanksPerHost) {
     return ranksPerHost != 0U && rank / ranksPerHost == peer / ranksPerHost;
 }
+
+// Dispatch roles are asymmetric: once 40 cores are active the send group is
+// fixed at 32 and the rest receive, so at least eight receivers remain. Smaller
+// launches keep the previous even split. Host reporting and the device layout
+// must use the same helpers.
+constexpr __aicore__ __forceinline__ uint32_t LlDispatchSendCores(uint32_t active) {
+    return active >= 40U ? 32U : active / 2U;
+}
+constexpr __aicore__ __forceinline__ uint32_t LlDispatchRecvCores(uint32_t active) {
+    return active - LlDispatchSendCores(active);
+}
 }
 
 namespace deep_ep {

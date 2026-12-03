@@ -59,6 +59,28 @@ def test_smooth_int8_plan_accepts_replicated_fp32_table(monkeypatch):
     assert calls["args"][-1] is True
 
 
+def test_smooth_int8_plan_accepts_shared_row(monkeypatch):
+    torch = pytest.importorskip("torch")
+    calls = {}
+
+    class Native:
+        @staticmethod
+        def low_latency_layout(*args):
+            calls["args"] = args
+            return {"capacity_rows": 64, "smooth_int8": bool(args[-1])}
+
+    monkeypatch.setattr(elastic, "require_native", lambda _: Native)
+    b, h, k, e = 8, 512, 8, 32
+    hidden = torch.randn(b, h, dtype=torch.bfloat16)
+    topk = torch.zeros(b, k, dtype=torch.int64)
+    weights = torch.rand(b, k, dtype=torch.float32)
+    # A single row is shared by every expert; the shape declares the mode.
+    smooth = torch.rand(1, h, dtype=torch.float32)
+    plan = make_ll_buffer()._low_latency_plan(hidden, topk, weights, e, b, smooth)
+    assert plan["smooth_int8"] is True
+    assert calls["args"][-1] is True
+
+
 def test_smooth_int8_plan_rejects_unsupported_tables(monkeypatch):
     torch = pytest.importorskip("torch")
     monkeypatch.setattr(
@@ -71,6 +93,9 @@ def test_smooth_int8_plan_rejects_unsupported_tables(monkeypatch):
     buffer = make_ll_buffer()
     assert buffer._low_latency_plan(hidden, topk, weights, e, b, torch.rand(e, h, dtype=torch.float16)) is None
     assert buffer._low_latency_plan(hidden, topk, weights, e, b, torch.rand(e, h // 2, dtype=torch.float32)) is None
+    # Only [1, H] and [E, H] are legal; flat and multi-row tables are rejected.
+    assert buffer._low_latency_plan(hidden, topk, weights, e, b, torch.rand(h, dtype=torch.float32)) is None
+    assert buffer._low_latency_plan(hidden, topk, weights, e, b, torch.rand(2, h, dtype=torch.float32)) is None
     noncontiguous = torch.rand(h, e, dtype=torch.float32).t()
     assert buffer._low_latency_plan(hidden, topk, weights, e, b, noncontiguous) is None
     # Prequantized FP8 input cannot be smoothed a second time.

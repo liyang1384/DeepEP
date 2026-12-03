@@ -432,10 +432,14 @@ __aicore__ __forceinline__ uint32_t CountRemotePeer(uint32_t rank, uint32_t worl
 __aicore__ __forceinline__ LlCountAssignment CountAssignment(uint32_t rank, uint32_t world, uint32_t experts,
     uint32_t cores, uint32_t core, bool allCore, bool directRanks)
 {
-    const uint32_t countCores = allCore ? cores : cores / 2U;
+    // Receive cores start after the send group; the count split uses the same
+    // physical boundary instead of a half-and-half assumption.
+    const uint32_t sendCores = LlDispatchSendCores(cores);
+    const uint32_t countCores = allCore ? cores : cores - sendCores;
+    const bool counting = allCore || core >= sendCores;
+    const uint32_t worker = allCore ? core : core - sendCores;
     uint32_t first = 0U, end = 0U;
-    if (allCore || core >= cores / 2U) {
-        const uint32_t worker = allCore ? core : core - cores / 2U;
+    if (counting) {
         const uint32_t base = experts / countCores, extra = experts % countCores;
         first = worker * base + (worker < extra ? worker : extra);
         end = first + base + (worker < extra ? 1U : 0U);
@@ -449,7 +453,7 @@ __aicore__ __forceinline__ LlCountAssignment CountAssignment(uint32_t rank, uint
         if (end < first) end = first;
     }
     const uint32_t records = end > first ? (experts + countCores - 1U) / countCores : 0U;
-    const uint32_t remote = directRanks ? CountRemotePeer(rank, world, core) : world;
+    const uint32_t remote = directRanks && counting ? CountRemotePeer(rank, world, worker) : world;
     const uint32_t remoteRecords = remote < world ? (experts / world + 1U + 7U) / 8U * 8U : 0U;
     return {first, end, remote, (records + 7U) / 8U * 8U, remoteRecords};
 }
@@ -707,10 +711,11 @@ struct alignas(kNumUbAlignmentBytes) DispatchReceiverQPrefix<true, kBytes> {
 
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenElems, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumRanksPerGroup, bool kDedup, bool kRdma,
-          bool kPrequantized, bool kSmoothInt8, uint32_t kQuantSlots>
+          bool kPrequantized, bool kSmoothInt8, uint32_t kQuantSlots, bool kSharedSmooth = false>
 struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
     static constexpr bool kDedupMode = kDedup;
     static constexpr bool kSmoothInt8Mode = kSmoothInt8;
+    static constexpr bool kSharedSmoothMode = kSharedSmooth;
     static constexpr uint32_t kSmoothSlots = kSmoothInt8 ? kQuantSlots : 1U;
     // Shape-derived axes. Only num_tokens stays a runtime argument.
     static constexpr EpServerDedupInputMode kInputMode =
@@ -723,8 +728,8 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
         DispatchServerDedupCountLayout(kNumExperts, kNumVecCores);
 
     static constexpr int kNumMaxRoutes = int(kNumMaxTokensPerRank * kNumTopk);
-    static constexpr int kNumSendCores = int(kNumVecCores / 2U);
-    static constexpr int kNumRecvCores = int(kNumVecCores / 2U);
+    static constexpr int kNumSendCores = int(LlDispatchSendCores(kNumVecCores));
+    static constexpr int kNumRecvCores = int(LlDispatchRecvCores(kNumVecCores));
     static constexpr int kNumLocalExperts = int(kNumExperts / kNumRanks);
     static constexpr int kNumGroups = int(kNumRanks / kNumRanksPerGroup);
     static constexpr int kNumPerCoreTokens = math::ceil_div(int(kNumMaxTokensPerRank), kNumSendCores);
@@ -733,8 +738,11 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
     // Count participation is shape-derived: small batches use every core.
     static constexpr bool kUseAllCoreCount =
         kNumMaxTokensPerRank < kEpServerDedupAllCoreCountBsThreshold;
-    static constexpr int kNumCountCores = kUseAllCoreCount ? int(kNumVecCores) : int(kNumVecCores / 2U);
+    static constexpr int kNumCountCores = kUseAllCoreCount ? int(kNumVecCores) : kNumRecvCores;
     static constexpr int kNumCountRecords = math::ceil_div(int(kNumExperts), kNumCountCores);
+    // Receivers may own more expert records than a count sender. Keep the
+    // snapshot large enough for either split; BS1 compact needs its 1024B image.
+    static constexpr int kNumCountRecvRecords = math::ceil_div(int(kNumExperts), kNumRecvCores);
     static constexpr bool kPackedFrames = kRdma && int(kNumRanks) > int(kNumRanksPerHost);
     static constexpr bool kDirectRanks = kRdma && int(kNumRanks) > int(kNumRanksPerHost);
     static constexpr int kNumRemoteRecords = kDirectRanks ? math::align(kNumLocalExperts + 1, 8) : 0;
@@ -752,7 +760,15 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
     static constexpr int kNumTaskRows = math::ceil_div(kNumCapacityRows, kNumRecvCores);
     static constexpr int kNumPrefixBytes = math::align(int(kNumExperts) * 4, 32);
     static constexpr int kNumTaskBytes = math::align(kNumTaskRows * 4, 32);
-    static constexpr int kNumCountSnapshotBytes = math::align(kNumCountRecords * 32, 256) + 256;
+    // EP16 BS1 compact count is shape-gated; other shapes never enter it.
+    static constexpr bool kCompactCountPath =
+        kSmoothInt8 && kDedup && !kPrequantized && kNumRanks == 16U && kNumExperts == 640U &&
+        kNumTopk == 8U && kNumMaxTokensPerRank == 256U && kNumVecCores >= 16U &&
+        kNumRanks <= kNumRanksPerHost;
+    static constexpr int kNumCountSnapshotRecords =
+        kNumCountRecords > kNumCountRecvRecords ? kNumCountRecords : kNumCountRecvRecords;
+    static constexpr int kNumCountSnapshotBytes = math::align(
+        math::max(kNumCountSnapshotRecords * 32, kCompactCountPath ? 1024 : 0), 256) + 256;
     static constexpr int kNumSumSlotBytes = math::align(kNumRecvCores * 32, 256);
     static constexpr int kNumReadyBytes = math::align(kNumRecvCores * 32 + 256, 256);
     static constexpr int kNumProbeBatch = 16;
@@ -843,7 +859,7 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
 
 template <uint32_t kRanks, uint32_t kTokens, uint32_t kHidden, uint32_t kTopk, uint32_t kExperts,
           uint32_t kVecCores, uint32_t kUbBytes, uint32_t kRanksPerGroup, bool kPrequantized, bool kSmoothInt8,
-          uint32_t kQuantSlots, bool kDedup, bool kRdma>
+          uint32_t kQuantSlots, bool kDedup, bool kRdma, bool kSharedSmooth = false>
 struct alignas(kNumUbAlignmentBytes) DispatchUBLayoutWithBuffer {
     // Axes re-exported for the phase classes, which template on this map.
     static constexpr uint32_t kNumRanks = kRanks;
@@ -859,8 +875,11 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayoutWithBuffer {
     static constexpr uint32_t kQuantSlotsMode = kQuantSlots;
     static constexpr bool kDedupMode = kDedup;
     static constexpr bool kRdmaMode = kRdma;
+    static constexpr bool kSharedSmoothMode = kSharedSmooth;
+    static constexpr int kNumSendCores = int(LlDispatchSendCores(kVecCores));
+    static constexpr int kNumRecvCores = int(LlDispatchRecvCores(kVecCores));
     using layout_t = DispatchUBLayout<kRanks, kTokens, kHidden, kTopk, kExperts, kVecCores, kRanksPerGroup,
-                                      kDedup, kRdma, kPrequantized, kSmoothInt8, kQuantSlots>;
+                                      kDedup, kRdma, kPrequantized, kSmoothInt8, kQuantSlots, kSharedSmooth>;
     static constexpr int kCountTxBytes = layout_t::kCountTxBytes;
     static constexpr int kPayloadBytes = int(layout_t::kData.packedPayloadBytes);
     static constexpr int kTokenStride = int(layout_t::kData.tokenStride);
@@ -930,6 +949,9 @@ struct DispatchContext {
     profile::DeviceProfile* profile = nullptr;
     comm::CountRetirement retirement;
     uint32_t rank_idx = 0U, num_tokens = 0U;
+    // Bytes between consecutive expert rows of the Smooth table: 0 when every
+    // expert shares row 0, otherwise H FP32 elements.
+    uint32_t smooth_expert_stride = 0U;
     uint64_t window_offset = 0U;
     CoreContext core{};
 };
@@ -1393,8 +1415,12 @@ __aicore__ inline void CountSendCnt(DispatchContext& ctx, __ubuf__ Layout* ub, C
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     const uint64_t routeBegin = profile_ ? profile_->CountClock() : 0U;
 #endif
-    // Same-host work keeps the original expert split. Each physical core owns
-    // remote rank tasks core, core+coreNum, ... independent of the BS threshold.
+    // Same-host work keeps the original expert split. Each counting core owns
+    // remote rank tasks worker, worker+countCores, ... independent of the BS
+    // threshold; the receive group starts after the send cores.
+    const uint32_t sendCores_ = LlDispatchSendCores(coreNum_);
+    const uint32_t countCores_ = useAllCoreCount_ ? coreNum_ : coreNum_ - sendCores_;
+    const uint32_t worker_ = useAllCoreCount_ ? aivId_ : aivId_ - sendCores_;
     const uint32_t cores = useAllCoreCount_ ? coreNum_ : aivUsedCumSum_;
     const auto assignment = CountAssignment(epRankId_, epWorldSize_, rscvStatusNum_,
                                             coreNum_, aivId_, useAllCoreCount_, directRanks_);
@@ -1419,7 +1445,7 @@ __aicore__ inline void CountSendCnt(DispatchContext& ctx, __ubuf__ Layout* ub, C
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
         uint32_t firstFrameIssued = 0U;
 #endif
-        for (uint32_t task = aivId_; task < epWorldSize_ - kNumRanksPerHost; task += coreNum_) {
+        for (uint32_t task = worker_; task < epWorldSize_ - kNumRanksPerHost; task += countCores_) {
             const uint32_t destination = CountRemotePeer(epRankId_, epWorldSize_, task);
             const uint32_t first = destination * moeExpertNumPerRank_;
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
@@ -1464,7 +1490,7 @@ __aicore__ inline void CountSendCnt(DispatchContext& ctx, __ubuf__ Layout* ub, C
                 if (!firstFrameIssued) { profile_->Mark<44>(); firstFrameIssued = 1U; }  // w44: send_count_first_frame_issued
                 // Only the last frame of this core's stride gets a clock so the
                 // per-frame post cost is not inflated by repeated scalar stores.
-                if (task + coreNum_ >= epWorldSize_ - kNumRanksPerHost) profile_->Mark<45>();  // w45: send_count_last_frame_issued
+                if (task + countCores_ >= epWorldSize_ - kNumRanksPerHost) profile_->Mark<45>();  // w45: send_count_last_frame_issued
             }
 #endif
             // Source GM slots are disjoint. Acquire the SDK's retired UB scratch
@@ -1581,11 +1607,11 @@ __aicore__ inline void CountPublishRecvCntSum(DispatchContext& ctx, __ubuf__ Lay
     constexpr uint32_t UB_ALIGN_DATA_COUNT = 8U;
     using layout_t = typename Layout::layout_t;
     const uint32_t aivId_ = ctx.core.index;
-    const uint32_t aivUsedAllToAll_ = uint32_t(layout_t::kNumRecvCores);
+    constexpr uint32_t sendCores_ = uint32_t(layout_t::kNumSendCores);
     __gm__ uint8_t* const stateGM_ = st.state_gm;
     __ubuf__ uint32_t* const sumSlot_ = ub->workspace.phases.count.sum_slot;
 
-    uint32_t newAivId = aivId_ - aivUsedAllToAll_;
+    uint32_t newAivId = aivId_ - sendCores_;
 
     // Compact scoreboard: one writer-owned 32B slot per receiver core, so
     // consumers read a single contiguous burst instead of a transposed row.
@@ -1660,7 +1686,7 @@ __aicore__ inline void CountWaitCumSumFlag(DispatchContext& ctx, __ubuf__ Layout
     constexpr uint32_t UB_ALIGN = uint32_t(kNumUbAlignmentBytes);
     constexpr uint32_t UB_ALIGN_DATA_COUNT = 8U;
     const uint32_t aivId_ = ctx.core.index;
-    const uint32_t aivUsedAllToAll_ = uint32_t(layout_t::kNumRecvCores);
+    constexpr uint32_t sendCores_ = uint32_t(layout_t::kNumSendCores);
     const uint32_t aivUsedCumSum_ = uint32_t(layout_t::kNumRecvCores);
     const uint32_t activeCumSumCores_ = st.active_cum_sum_cores;
     __gm__ uint8_t* const stateGM_ = st.state_gm;
@@ -1669,7 +1695,7 @@ __aicore__ inline void CountWaitCumSumFlag(DispatchContext& ctx, __ubuf__ Layout
     __ubuf__ uint32_t* const clean_ = ub->workspace.phases.count.clean;
 
     const uint32_t targetFlag = activeCumSumCores_ * UB_ALIGN_DATA_COUNT;
-    const uint32_t newAivId = aivId_ - aivUsedAllToAll_;
+    const uint32_t newAivId = aivId_ - sendCores_;
     uint32_t cumSumFlagOffset =
         layout_t::kCountLayout.cumsumFlagOffset + newAivId * aivUsedCumSum_ * UB_ALIGN;
 
@@ -1806,7 +1832,7 @@ __aicore__ inline void CountCalRecvAndSetFlag(DispatchContext& ctx, __ubuf__ Lay
     constexpr uint32_t UB_ALIGN = uint32_t(kNumUbAlignmentBytes);
     constexpr uint32_t UB_ALIGN_DATA_COUNT = 8U;
     const uint32_t aivId_ = ctx.core.index;
-    const uint32_t aivUsedAllToAll_ = uint32_t(layout_t::kNumRecvCores);
+    constexpr uint32_t sendCores_ = uint32_t(layout_t::kNumSendCores);
     const uint32_t aivUsedCumSum_ = uint32_t(layout_t::kNumRecvCores);
     const uint32_t recStatusNumPerCore_ = st.status_per_core;
     const uint32_t startStatusIndex_ = st.start_status_index;
@@ -1820,7 +1846,7 @@ __aicore__ inline void CountCalRecvAndSetFlag(DispatchContext& ctx, __ubuf__ Lay
     __ubuf__ uint32_t* const sumSlot_ = ub->workspace.phases.count.sum_slot;
 
     if (recStatusNumPerCore_ == 0U) return;
-    uint32_t newAivId = aivId_ - aivUsedAllToAll_;
+    uint32_t newAivId = aivId_ - sendCores_;
     // 当前 UB 中是片段内前缀；先等待所有片段总数，再累加编号更小接收核的总数。
     // 这样得到全 rank 接收表中的基址，各核可独立修正自己负责的片段。
     if (profile_) profile_->Mark<26>();  // w26: cumsum_peer_join_begin
@@ -1872,15 +1898,15 @@ __aicore__ inline void CountRecvCnt(DispatchContext& ctx, __ubuf__ Layout* ub, C
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t rscvStatusNum_ = Layout::kNumExperts;
     constexpr uint32_t aivUsedCumSum_ = uint32_t(layout_t::kNumRecvCores);
+    constexpr uint32_t sendCores_ = uint32_t(layout_t::kNumSendCores);
     const uint32_t aivId_ = ctx.core.index;
-    const uint32_t aivUsedAllToAll_ = aivUsedCumSum_;
 
     // 接收端控制区共有 localExperts×worldSize（等于 experts）条记录，
     // 按“本地专家 → 来源 rank”排列；每个接收核负责一段连续记录。
     // Each count owns a 512B GM slot, so contiguous ownership can split at any
     // record. Keep all nonempty receivers active and their loads within one record.
     st.active_cum_sum_cores = rscvStatusNum_ < aivUsedCumSum_ ? rscvStatusNum_ : aivUsedCumSum_;
-    const uint32_t receiver = aivId_ - aivUsedAllToAll_;
+    const uint32_t receiver = aivId_ - sendCores_;
     // Inactive receivers still join prefix readiness in CompleteCumsum.
     if (receiver >= st.active_cum_sum_cores) return;
     CountSplitToCore(rscvStatusNum_, aivUsedCumSum_, receiver, st.start_status_index, st.end_status_index,
@@ -1907,15 +1933,15 @@ __aicore__ inline void CountCompleteCumsum(DispatchContext& ctx, __ubuf__ Layout
     constexpr uint32_t rscvStatusNum_ = Layout::kNumExperts;
     constexpr uint32_t moeExpertNumPerRank_ = uint32_t(layout_t::kNumLocalExperts);
     constexpr uint32_t epWorldSize_ = Layout::kNumRanks;
+    constexpr uint32_t sendCores_ = uint32_t(layout_t::kNumSendCores);
     const uint32_t aivId_ = ctx.core.index;
-    const uint32_t aivUsedAllToAll_ = uint32_t(layout_t::kNumRecvCores);
     profile::DeviceProfile* const profile_ = ctx.profile;
     __gm__ uint8_t* const recvCntWorkspaceGM_ = st.recv_cnt_workspace_gm;
     __gm__ uint8_t* const expertTokenNumsGM_ = ctx.expert_token_nums;
 
     // Convert the physical AIV index to its receive-group index.
     // All receivers join readiness; only receiver0 needs a count-stage prefix.
-    const uint32_t receiver = aivId_ - aivUsedAllToAll_;
+    const uint32_t receiver = aivId_ - sendCores_;
     // 各核先写前缀再发完成标记；全部标记到齐后，读取才不会混入未更新片段。
     if (profile_) profile_->Mark<28>();  // w28: prefix_ready_wait_begin
     CountWaitCumSumFlag(ctx, ub, st);
@@ -1939,6 +1965,114 @@ __aicore__ inline void CountCompleteCumsum(DispatchContext& ctx, __ubuf__ Layout
         Store(expertTokenNumsGM_, expertCounts, moeExpertNumPerRank_ * sizeof(int64_t));
     }
     // No listening table or payload receive/copy is constructed in this increment.
+}
+
+// EP16 BS1 compact count: the only entry is the shape-gated smooth/dedup path
+// with B=1. Each source publishes one 64B route record (two 32B blocks, four
+// expert ids plus ready) to every target; eight logical receive cores take a
+// private 1024B snapshot, build the same 640-record C prefix and publish their
+// 80-record fragments. Receiver 0 writes the 40 expert counts and reclaims the
+// snapshot after all eight confirmations.
+constexpr uint32_t kLlCompactRecvCores = 8U;
+
+template <class Layout>
+__aicore__ inline void CompactCountStage(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
+{
+    using layout_t = typename Layout::layout_t;
+    constexpr uint32_t world_ = Layout::kNumRanks;
+    constexpr uint32_t k_ = Layout::kNumTopk;
+    constexpr uint32_t experts_ = Layout::kNumExperts;
+    constexpr uint32_t localExperts_ = uint32_t(layout_t::kNumLocalExperts);
+    constexpr uint32_t recvCores_ = kLlCompactRecvCores;
+    constexpr uint32_t fragment_ = experts_ / recvCores_;
+    constexpr uint32_t sendCores_ = uint32_t(layout_t::kNumSendCores);
+    constexpr uint64_t recordsBytes_ = uint64_t(ub::kCompactSourceRecords) * ub::kCompactRecordBytes;
+    constexpr uint64_t recordsOffset_ = 2ULL * layout_t::kCountLayout.prefixStride;
+    constexpr uint64_t ackOffset_ = recordsOffset_ + recordsBytes_;
+    const uint32_t core_ = ctx.core.index, cores_ = ctx.core.count, rank_ = ctx.view.rank;
+    __ubuf__ uint32_t* const routes_ = reinterpret_cast<__ubuf__ uint32_t*>(ub->workspace.routes);
+    __ubuf__ uint32_t* const record_ = reinterpret_cast<__ubuf__ uint32_t*>(ub->workspace.phases.count.work);
+    __ubuf__ uint32_t* const snapshot_ = ub->workspace.phases.count.snapshot;
+    __ubuf__ uint32_t* const ids_ = ub->workspace.phases.count.dense;
+    __ubuf__ uint32_t* const compacted_ = ids_ + 128U;
+    __ubuf__ uint32_t* const counts_ = ub->workspace.phases.count.scalar;
+    __ubuf__ int32_t* const prefix_ = ub->workspace.phases.receiver.prefix;
+    __ubuf__ int32_t* const qprefix_ = ub->workspace.phases.receiver.qprefix;
+    __gm__ uint8_t* const state_ = st.state_gm + layout_t::kCountLayout.prefixOffset;
+
+    Load(routes_, ctx.expert_ids, k_ * sizeof(int32_t));
+    Sync<PIPE_MTE2, PIPE_S>();
+
+    // Sources publish their route record to every target rank. 56 cores use
+    // physical 8..23; smaller launches stride the same range over all targets.
+    const uint32_t publishCores = cores_ - 8U < world_ ? cores_ - 8U : world_;
+    if (publishCores && core_ >= 8U && core_ < 8U + publishCores) {
+        // Every physical core publishes the same this-rank record to its own
+        // destination(s); the record's source index is the source rank.
+        Fill(record_, 0U, uint32_t(ub::kCompactRecordBytes) / sizeof(uint32_t));
+        Sync<PIPE_V, PIPE_S>();
+        for (uint32_t k = 0; k < 8U; ++k) record_[k < 4U ? k : 8U + (k - 4U)] = routes_[k];
+        record_[4U] = 0x3f800000U;
+        record_[12U] = 0x3f800000U;
+        Sync<PIPE_S, PIPE_MTE3>();
+        const uint32_t publisher = core_ - 8U;
+        for (uint32_t dst = publisher; dst < world_; dst += publishCores)
+            Store(ctx.view.peer_ptr(dst) + st.state_offset + layout_t::kCountLayout.prefixOffset +
+                      recordsOffset_ + uint64_t(rank_) * ub::kCompactRecordBytes,
+                  record_, ub::kCompactRecordBytes);
+    }
+
+    // Only logical receiver 0..7 take part in the compact count.
+    if (core_ < sendCores_ || core_ >= sendCores_ + recvCores_) return;
+    const uint32_t receiver = core_ - sendCores_;
+
+    while (true) {
+        Load(snapshot_, state_ + recordsOffset_, uint32_t(recordsBytes_));
+        Sync<PIPE_MTE2, PIPE_S>();
+        if (ub::CompactRoutesReady(snapshot_)) break;
+    }
+    // Confirm the private snapshot before using it; receiver 0 waits for all.
+    counts_[0] = 0x3f800000U;
+    Sync<PIPE_S, PIPE_MTE3>();
+    Store(state_ + ackOffset_ + uint64_t(receiver) * 32U, counts_, 32U);
+    // The same 32B slot is reused for the compacted counts; wait for the ack
+    // DMA to consume it before Scalar overwrites word 0.
+    Sync<PIPE_MTE3, PIPE_S>();
+
+    const uint32_t mapped = ub::MapCompactRoutes(snapshot_, rank_, experts_, localExperts_, ids_);
+    ub::CompactValidRecords(ids_, mapped, compacted_, counts_);
+    const uint32_t countA = counts_[0], countB = counts_[8];
+    for (uint32_t i = 0; i < experts_; ++i) qprefix_[i] = 0;
+    if (countA + countB <= ub::kCompactSourceRecords)
+        ub::SparsePrefix640(compacted_, countA, compacted_ + 64U, countB, prefix_, experts_);
+    else
+        ub::HistogramPrefix640(compacted_, countA, compacted_ + 64U, countB, prefix_, experts_);
+
+    const uint32_t start = receiver * fragment_;
+    Sync<PIPE_S, PIPE_MTE3>();
+    Store(ctx.send_counts + start * sizeof(int32_t), prefix_ + start, fragment_ * sizeof(int32_t));
+    Store(st.recv_cnt_workspace_gm + start * sizeof(int32_t), prefix_ + start,
+          fragment_ * sizeof(int32_t));
+    Store(st.recv_cnt_workspace_gm + layout_t::kCountLayout.prefixStride + start * sizeof(int32_t),
+          qprefix_ + start, fragment_ * sizeof(int32_t));
+
+    if (receiver != 0U) return;
+    // Reclaim the shared image only after every private snapshot is confirmed.
+    while (true) {
+        Load(snapshot_, state_ + ackOffset_, recvCores_ * 32U);
+        Sync<PIPE_MTE2, PIPE_S>();
+        uint32_t ready = 0U;
+        for (uint32_t i = 0; i < recvCores_; ++i)
+            ready += snapshot_[i * 8U] == 0x3f800000U ? 1U : 0U;
+        if (ready == recvCores_) break;
+    }
+    auto expertCounts = ub->workspace.phases.count.expert_counts;
+    ub::ExpertCounts40(prefix_, expertCounts, localExperts_, world_);
+    Fill(snapshot_, 0U, uint32_t((recordsBytes_ + recvCores_ * 32U) / sizeof(uint32_t)));
+    Sync<PIPE_V, PIPE_MTE3>();
+    Store(state_ + recordsOffset_, snapshot_, uint32_t(recordsBytes_ + recvCores_ * 32U));
+    Sync<PIPE_S, PIPE_MTE3>();
+    Store(ctx.expert_token_nums, expertCounts, localExperts_ * sizeof(int64_t));
 }
 
 // 摘要：等待本核全部流水收尾，并恢复初始化前的 CTRL[60] 设置。
@@ -1967,6 +2101,11 @@ struct SenderPhaseState {
     uint32_t fp32_token = UINT32_MAX;
     uint32_t smooth_ready_expert = UINT32_MAX, smooth_slot = 0U;
     bool fp32_valid = false, smooth_ready = false;
+    // Shared Smooth: the final INT8 payload/scale of the most recent token on
+    // this sender core. Each new kernel starts invalid; a different token must
+    // re-quantize even when it was seen earlier.
+    uint32_t shared_quant_token = UINT32_MAX;
+    bool shared_quant_valid = false;
     // A smooth slot may still be read by Vector after the packet that used it;
     // armed[] records that (V,MTE2) event before the slot is overwritten.
     bool smooth_armed[2] = {false, false};
@@ -1993,8 +2132,9 @@ struct SenderInputOperations {
 template <class Layout>
 __aicore__ inline uint32_t SenderCalTokenSendExpertCnt(__ubuf__ Layout* ub, uint32_t expert, uint32_t index)
 {
-    constexpr uint32_t k_ = Layout::kNumTopk;
-    if (index < k_) return 0U;
+    // q is the number of earlier routes (same source, same expert). The first
+    // token must also count earlier top-k slots of the same expert, so the old
+    // "index < TopK -> 0" fast path would let repeated experts overwrite.
     ub::RoutePrefixCount(ub->workspace.phases.sender.qdst, ub->workspace.routes, index, int32_t(expert));
     asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
@@ -2140,7 +2280,8 @@ template <class Layout>
 __aicore__ inline void SenderLoadSmoothRow(DispatchContext& ctx, __ubuf__ uint8_t* slot, uint32_t expert)
 {
     constexpr uint32_t h_ = Layout::kNumHiddenElems;
-    const uint64_t smooth_offset = uint64_t(expert) * h_ * sizeof(float);
+    // Shared mode uses stride 0, so every expert row resolves to row 0.
+    const uint64_t smooth_offset = uint64_t(expert) * ctx.smooth_expert_stride;
     asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(slot),
         reinterpret_cast<__gm__ uint8_t*>(ctx.input_scales + smooth_offset), 1U,
         uint32_t(h_ * sizeof(float)), 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
@@ -2159,6 +2300,7 @@ __aicore__ inline void SenderSendPacket(DispatchContext& ctx, __ubuf__ Layout* u
     constexpr uint32_t lanes_ = uint32_t(Layout::kSenderLanes);
     constexpr uint32_t h_ = Layout::kNumHiddenElems;
     constexpr bool smooth_ = Layout::kSmoothInt8Mode;
+    constexpr bool shared_ = Layout::kSharedSmoothMode;
     constexpr EpServerDedupDataLayout data_ = layout_t::kData;
 
     const uint32_t destination = expert / localExperts_;
@@ -2184,49 +2326,64 @@ __aicore__ inline void SenderSendPacket(DispatchContext& ctx, __ubuf__ Layout* u
         if (int8_wire) {
             constexpr uint32_t kSlots = Layout::kQuantSlotsMode;
             auto& quant = ub->workspace.phases.sender.quant;
-            uint32_t slot = 0U;
-            bool load_current = true;
-            if constexpr (kSlots > 1U) {
-                if (st.smooth_ready) {
-                    // Retire the previous prefetch (even on a mismatch) first.
-                    asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                    st.smooth_ready = false;
-                    if (st.smooth_ready_expert == expert) {
-                        slot = st.smooth_slot;
-                        load_current = false;
+            // Shared Smooth: the same INT8 payload and scale serve every route of
+            // this token. The packet tail, q and destination are still per route.
+            // The earlier input_reuse.Prepare already established the Vector to
+            // Scalar tail protection (EVENT_ID0) on a hit.
+            const bool shared_hit = shared_ && st.shared_quant_valid && st.shared_quant_token == token;
+            if (!shared_hit) {
+                uint32_t slot = 0U;
+                bool load_current = true;
+                if constexpr (kSlots > 1U) {
+                    if (st.smooth_ready) {
+                        // Consume the previous prefetch even on a mismatch; never
+                        // leave its completion event pending.
+                        asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                        st.smooth_ready = false;
+                        if (st.smooth_ready_expert == expert) {
+                            slot = st.smooth_slot;
+                            load_current = false;
+                        }
                     }
                 }
-            }
-            if (load_current) {
-                slot = 0U;
-                SenderAcquireSmoothSlot(st, slot);
-                SenderLoadSmoothRow<Layout>(ctx, quant.smooth[slot], expert);
-                asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            }
-            // Convert each token once; every same-host expert reuses the FP32 row.
-            if (!st.fp32_valid || st.fp32_token != token) {
-                llquant::PrepareToken(quant.fp32, st.cached_payload, h_);
-                st.fp32_token = token;
-                st.fp32_valid = true;
-            }
-            if constexpr (kSlots > 1U) {
-                if (next_expert != UINT32_MAX && !ctx.view.remote_write(next_expert / localExperts_)) {
-                    // Prefetch the next same-host row while the current one runs.
-                    const uint32_t next_slot = slot ^ 1U;
-                    SenderAcquireSmoothSlot(st, next_slot);
-                    SenderLoadSmoothRow<Layout>(ctx, quant.smooth[next_slot], next_expert);
+                if (load_current) {
+                    slot = 0U;
+                    SenderAcquireSmoothSlot(st, slot);
+                    SenderLoadSmoothRow<Layout>(ctx, quant.smooth[slot], expert);
                     asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                    st.smooth_ready = true;
-                    st.smooth_ready_expert = next_expert;
-                    st.smooth_slot = next_slot;
+                    asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                }
+                // Convert each token once; every same-host expert reuses the FP32 row.
+                if (!st.fp32_valid || st.fp32_token != token) {
+                    llquant::PrepareToken(quant.fp32, st.cached_payload, h_);
+                    st.fp32_token = token;
+                    st.fp32_valid = true;
+                }
+                if constexpr (kSlots > 1U) {
+                    // Shared mode has no per-expert row to prefetch.
+                    if constexpr (!shared_) {
+                        if (next_expert != UINT32_MAX && !ctx.view.remote_write(next_expert / localExperts_)) {
+                            // Prefetch the next same-host row while the current one runs.
+                            const uint32_t next_slot = slot ^ 1U;
+                            SenderAcquireSmoothSlot(st, next_slot);
+                            SenderLoadSmoothRow<Layout>(ctx, quant.smooth[next_slot], next_expert);
+                            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                            st.smooth_ready = true;
+                            st.smooth_ready_expert = next_expert;
+                            st.smooth_slot = next_slot;
+                        }
+                    }
+                }
+                const float scale = llquant::QuantizeExpert(
+                    quant.int8_payload, quant.fp32, quant.smooth[slot], quant.work, quant.half, quant.scalar,
+                    h_);
+                SenderReleaseSmoothSlot(st, slot);
+                llquant::StoreScale(quant.int8_payload, uint32_t(data_.quantCount), scale);
+                if constexpr (shared_) {
+                    st.shared_quant_token = token;
+                    st.shared_quant_valid = true;
                 }
             }
-            const float scale = llquant::QuantizeExpert(
-                quant.int8_payload, quant.fp32, quant.smooth[slot], quant.work, quant.half, quant.scalar,
-                h_);
-            SenderReleaseSmoothSlot(st, slot);
-            llquant::StoreScale(quant.int8_payload, uint32_t(data_.quantCount), scale);
             payload = quant.int8_payload;
             wire_offset = uint32_t(data_.int8TailOffset);
             wire_blocks = uint32_t(data_.int8BlockCount);
@@ -2397,7 +2554,7 @@ template <class Layout, class XType>
 __aicore__ inline void SenderSendWithoutDedup(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st)
 {
     using layout_t = typename Layout::layout_t;
-    constexpr uint32_t sendCores_ = uint32_t(Layout::kNumVecCores / 2U);
+    constexpr uint32_t sendCores_ = uint32_t(Layout::kNumSendCores);
     constexpr uint32_t k_ = Layout::kNumTopk;
     constexpr uint32_t Group = Layout::kNumRanksPerGroup;
     constexpr uint32_t experts_ = Layout::kNumExperts;
@@ -2437,7 +2594,7 @@ template <class Layout, class XType>
 __aicore__ inline void SendStage(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st)
 {
     using layout_t = typename Layout::layout_t;
-    constexpr uint32_t sendCores_ = uint32_t(Layout::kNumVecCores / 2U);
+    constexpr uint32_t sendCores_ = uint32_t(Layout::kNumSendCores);
     constexpr uint32_t Group = Layout::kNumRanksPerGroup;
     constexpr uint32_t k_ = Layout::kNumTopk;
     constexpr bool enableDedup_ = Layout::kDedupMode;
@@ -2684,7 +2841,8 @@ __aicore__ inline void ReceiverLoadSmooth(DispatchContext& ctx, __ubuf__ Layout*
 {
     constexpr uint32_t h_ = Layout::kNumHiddenElems;
     auto* quant = &ub->workspace.phases.receiver.quant;
-    const uint64_t smooth_offset = uint64_t(expert) * h_ * sizeof(float);
+    // Shared mode uses stride 0, so every expert row resolves to row 0.
+    const uint64_t smooth_offset = uint64_t(expert) * ctx.smooth_expert_stride;
     asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(quant->smooth[slot]),
         reinterpret_cast<__gm__ uint8_t*>(ctx.input_scales + smooth_offset), 1U,
         uint32_t(h_ * sizeof(float)), 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
@@ -2716,6 +2874,14 @@ __aicore__ inline void ReceiverGateScalarToVector()
 {
     asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID6);
     asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID6);
+}
+
+// Shared relay reuses one output slot: Scalar must not rewrite the packet tail
+// until the previous Vector pack finished reading it.
+__aicore__ inline void ReceiverGateVectorToScalar()
+{
+    asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+    asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
 }
 
 // Entry (BF16) and terminal (INT8) handling for one ready slot. The INT8 wire
@@ -2811,8 +2977,9 @@ __aicore__ inline void ReceiverConsumeSmooth(DispatchContext& ctx, __ubuf__ Layo
         const uint32_t expert = own ? globalExpert : (entry & 0xffffU);
         const uint32_t q = own ? 0U : (entry >> 16U);
         // Smooth and output slots rotate independently: a cross-packet hit may
-        // start smooth at slot 1 while outputs always start at slot 0.
-        const uint32_t out_slot = i % kSlots;
+        // start smooth at slot 1 while outputs always start at slot 0. Shared
+        // Smooth fixes the output slot: every member reuses slot 0's payload.
+        const uint32_t out_slot = Layout::kSharedSmoothMode ? 0U : i % kSlots;
         const uint32_t smooth_slot = (smooth_start + i) % kSlots;
 
         if (i == 0U) {
@@ -2843,11 +3010,19 @@ __aicore__ inline void ReceiverConsumeSmooth(DispatchContext& ctx, __ubuf__ Layo
         }
 
         ReceiverAcquireOutSlot(st, out_slot);
-        const float scale = llquant::QuantizeExpert(quant->out[out_slot].payload, quant->fp32,
-                                                    quant->smooth[smooth_slot], quant->work, quant->half,
-                                                    quant->scalar, h_);
-        ReceiverReleaseSmoothSlot(st, smooth_slot);
-        llquant::StoreScale(quant->out[out_slot].payload, uint32_t(data_.quantCount), scale);
+        if (Layout::kSharedSmoothMode && i != 0U) {
+            // Every expert shares one Smooth row, so the first member's INT8
+            // payload and scale are reused. Retire the previous MTE3 reader,
+            // then protect the packed tail before Scalar rewrites it.
+            ReceiverGateVectorToScalar();
+            ReceiverReleaseSmoothSlot(st, smooth_slot);
+        } else {
+            const float scale = llquant::QuantizeExpert(quant->out[out_slot].payload, quant->fp32,
+                                                        quant->smooth[smooth_slot], quant->work, quant->half,
+                                                        quant->scalar, h_);
+            ReceiverReleaseSmoothSlot(st, smooth_slot);
+            llquant::StoreScale(quant->out[out_slot].payload, uint32_t(data_.quantCount), scale);
+        }
 
         if (own) {
             ReceiverGateVectorToMte3();
@@ -3041,27 +3216,37 @@ template <class Layout>
 __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, ReceiverPhaseState& st)
 {
     using layout_t = typename Layout::layout_t;
-    constexpr uint32_t recvCoreNum_ = uint32_t(Layout::kNumVecCores / 2U);
+    constexpr uint32_t sendCores_ = uint32_t(Layout::kNumSendCores);
+    constexpr uint32_t recvCoreNum_ = uint32_t(Layout::kNumRecvCores);
     constexpr uint32_t experts_ = Layout::kNumExperts;
     constexpr uint32_t kProbeBatch = uint32_t(layout_t::kNumProbeBatch);
-    constexpr uint32_t kReceiverLanes = uint32_t(Layout::kReceiverLanes);
+    constexpr uint32_t kReceiverLanes = uint32_t(layout_t::kReceiverLanes);
     constexpr EpServerDedupDataLayout data_ = layout_t::kData;
     const TransportView& view_ = ctx.view;
     profile::DeviceProfile* profile = ctx.profile;
     __ubuf__ int32_t* const prefix_ = ub->workspace.phases.receiver.prefix;
     __ubuf__ int32_t* qprefix_ = nullptr;
     __ubuf__ float* const flags_ = ub->buffers.receiver.probe.flags;
+    // BS1 compact counting already left the complete prefix in this core's UB;
+    // only the eight logical receivers it used allocate tasks.
+    const bool compact = layout_t::kCompactCountPath && ctx.num_tokens == 1U;
 
     // Count UB users are drained; the receiver section reuses that space.
-    st.receiver = ctx.core.index - recvCoreNum_;
+    st.receiver = ctx.core.index - sendCores_;
+    if (compact && st.receiver >= kLlCompactRecvCores) return;
+    const uint32_t taskCores = compact ? kLlCompactRecvCores : recvCoreNum_;
     const uint32_t prefixBytes = math::align(experts_ * 4U, 32U);
     const auto& counts = layout_t::kCountLayout;
-    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(prefix_), reinterpret_cast<__gm__ uint8_t*>(ctx.view.local_ptr() + ctx.window_offset +
-        counts.cntOffset + counts.prefixOffset), 1U, prefixBytes, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, prefixBytes + 0U, math::align(prefixBytes, 32U) + 0U);
+    if (!compact) {
+        asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(prefix_), reinterpret_cast<__gm__ uint8_t*>(ctx.view.local_ptr() + ctx.window_offset +
+            counts.cntOffset + counts.prefixOffset), 1U, prefixBytes, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, prefixBytes + 0U, math::align(prefixBytes, 32U) + 0U);
+    }
     if constexpr (Layout::kSmoothInt8Mode) {
         qprefix_ = ub->workspace.phases.receiver.qprefix;
-        asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(qprefix_), reinterpret_cast<__gm__ uint8_t*>(ctx.view.local_ptr() + ctx.window_offset +
-            counts.cntOffset + counts.qPrefixOffset), 1U, prefixBytes, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, prefixBytes + 0U, math::align(prefixBytes, 32U) + 0U);
+        if (!compact) {
+            asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(qprefix_), reinterpret_cast<__gm__ uint8_t*>(ctx.view.local_ptr() + ctx.window_offset +
+                counts.cntOffset + counts.qPrefixOffset), 1U, prefixBytes, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, prefixBytes + 0U, math::align(prefixBytes, 32U) + 0U);
+        }
     }
     asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
@@ -3071,7 +3256,7 @@ __aicore__ inline void RecvStage(DispatchContext& ctx, __ubuf__ Layout* ub, Rece
     st.tasks.Build(prefix_, qprefix_, uint32_t(view_.rank),
                    uint32_t(view_.num_ranks), experts_, Layout::kNumMaxTokensPerRank, st.receiver,
                    ub->workspace.phases.receiver.task_pos,
-                   ub->workspace.phases.receiver.pending_idx, recvCoreNum_, uint32_t(layout_t::kNumTaskRows));
+                   ub->workspace.phases.receiver.pending_idx, taskCores, uint32_t(layout_t::kNumTaskRows));
     if (profile) {
         profile->Mark<31>();  // w31: receive_tasks_built
         profile->Value<37>(st.tasks.Count());  // w37: receive_task_count
@@ -3246,7 +3431,7 @@ EP_STATIC_ASSERT(offsetof(DispatchArgs, ffts_val) == 168U, "ffts slot offset");
 // keeps a single-slot correct path instead of failing UB admission.
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenBytes, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumUbBytes, uint32_t kNumRanksPerGroup,
-          bool kPrequantized, bool kSmoothInt8, bool kDedup, bool kRdma>
+          bool kPrequantized, bool kSmoothInt8, bool kDedup, bool kRdma, bool kSharedSmooth = false>
 constexpr __aicore__ __forceinline__ uint32_t DispatchQuantSlots()
 {
     if constexpr (!kSmoothInt8) {
@@ -3255,7 +3440,7 @@ constexpr __aicore__ __forceinline__ uint32_t DispatchQuantSlots()
         constexpr uint32_t hiddenElems = kPrequantized ? kNumHiddenBytes : kNumHiddenBytes / 2U;
         using layout2 = DispatchUBLayout<kNumRanks, kNumMaxTokensPerRank, hiddenElems, kNumTopk,
                                          kNumExperts, kNumVecCores, kNumRanksPerGroup, kDedup, kRdma,
-                                         kPrequantized, kSmoothInt8, 2U>;
+                                         kPrequantized, kSmoothInt8, 2U, kSharedSmooth>;
         constexpr int stageBytes = 2 * int(layout2::kData.packedPayloadBytes);
         constexpr int rdmaSlots = kRdma ? int(rdma::kCoreBytes) / int(layout2::kData.tokenStride) : 0;
         constexpr int rdmaBytes = kRdma
@@ -3271,7 +3456,7 @@ constexpr __aicore__ __forceinline__ uint32_t DispatchQuantSlots()
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenBytes, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumUbBytes,
           uint32_t kNumRanksPerGroup,
-          bool kPrequantized, bool kSmoothInt8, bool kDedup, bool kRdma>
+          bool kPrequantized, bool kSmoothInt8, bool kDedup, bool kRdma, bool kSharedSmooth = false>
 __aicore__ inline void dispatch_body(
     __gm__ uint8_t* x, __gm__ uint8_t* expert_ids, __gm__ uint8_t* expert_scales,
     __gm__ uint8_t* expand_x_out, __gm__ uint8_t* dynamic_scales_out, __gm__ uint8_t* expert_token_nums_out,
@@ -3314,10 +3499,14 @@ __aicore__ inline void dispatch_body(
                                                        : kNumHiddenBytes / sizeof(XType);
     constexpr uint32_t kQuantSlots = DispatchQuantSlots<
         kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores, kNumUbBytes,
-        kNumRanksPerGroup, kPrequantized, kSmoothInt8, kDedup, kRdma>();
+        kNumRanksPerGroup, kPrequantized, kSmoothInt8, kDedup, kRdma, kSharedSmooth>();
+    EP_STATIC_ASSERT(!(kSharedSmooth && kPrequantized),
+                     "Shared Smooth cannot reuse a prequantized FP8 input");
+    EP_STATIC_ASSERT(!kSharedSmooth || kSmoothInt8, "Shared Smooth requires the Smooth INT8 mode");
     using ub_layout_t = DispatchUBLayoutWithBuffer<kNumRanks, kNumMaxTokensPerRank, kNumHiddenElems, kNumTopk,
                                                    kNumExperts, kNumVecCores, kNumUbBytes, kNumRanksPerGroup,
-                                                   kPrequantized, kSmoothInt8, kQuantSlots, kDedup, kRdma>;
+                                                   kPrequantized, kSmoothInt8, kQuantSlots, kDedup, kRdma,
+                                                   kSharedSmooth>;
     EP_STATIC_ASSERT(sizeof(ub_layout_t) <= kNumUbBytes, "Dispatch UB capacity");
     // Lane count is a compile-time fact; the map asserts at least one lane.
     // UB address space starts at zero; the map's member order is the layout.
@@ -3354,6 +3543,9 @@ __aicore__ inline void dispatch_body(
     context.rank_idx = uint32_t(rank_idx);
     context.num_tokens = uint32_t(num_tokens);
     context.window_offset = DispatchServerDedupWindowOffset(int64_t(magic));
+    // Shared Smooth keeps every expert on row 0; per-expert tables advance by H
+    // FP32 elements per expert. Bytes are wide enough for either mode.
+    context.smooth_expert_stride = kSharedSmooth ? 0U : uint32_t(kNumHiddenElems * sizeof(float));
     context.core = core;
 
     CountPhaseState count_state;
@@ -3362,17 +3554,35 @@ __aicore__ inline void dispatch_body(
 
     SenderPhaseState sender_state;
     ReceiverPhaseState receiver_state;
-    const uint32_t send_cores = core.count / 2U;
+    const uint32_t send_cores = LlDispatchSendCores(core.count);
+    // BS1 compact counting replaces the general count exchange; BS32 and every
+    // other shape keep the original path. The branch is compiled only for the
+    // admitted compact shape.
+    constexpr bool kCompactPath = ub_layout_t::layout_t::kCompactCountPath;
+    const bool compact_count = kCompactPath && context.num_tokens == 1U;
     profile_state.Mark<5>();
 
     profile_state.Mark<6>();
-    CountSendCnt<ub_layout_t>(context, ub, count_state);
+    if constexpr (kCompactPath) {
+        if (compact_count) CompactCountStage<ub_layout_t>(context, ub, count_state);
+        else CountSendCnt<ub_layout_t>(context, ub, count_state);
+    } else {
+        CountSendCnt<ub_layout_t>(context, ub, count_state);
+    }
     profile_state.Mark<7>();
 
     if (core.index < send_cores) {
         profile_state.Mark<8>();
         SendStage<ub_layout_t, XType>(context, ub, sender_state);
         profile_state.Mark<9>();
+    } else if (compact_count) {
+        // The compact path already published the prefix and expert counts.
+        profile_state.Mark<10>();
+        profile_state.Mark<14>();
+        asc_sync_pipe(PIPE_ALL);
+        profile_state.Mark<18>();
+        RecvStage<ub_layout_t>(context, ub, receiver_state);
+        profile_state.Mark<19>();
     } else {
         profile_state.Mark<10>();
         CountRecvCnt<ub_layout_t>(context, ub, count_state);
@@ -3410,7 +3620,7 @@ __aicore__ inline void dispatch_body(
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenBytes, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumUbBytes,
           uint32_t kNumRanksPerGroup,
-          bool kPrequantized, bool kSmoothInt8, bool kDedup, bool kRdma>
+          bool kPrequantized, bool kSmoothInt8, bool kDedup, bool kRdma, bool kSharedSmooth = false>
 __global__ __aicore__ void dispatch_impl(
     __gm__ uint8_t* x, __gm__ uint8_t* expert_ids, __gm__ uint8_t* expert_scales,
     __gm__ uint8_t* expand_x_out, __gm__ uint8_t* dynamic_scales_out, __gm__ uint8_t* expert_token_nums_out,
@@ -3424,7 +3634,7 @@ __global__ __aicore__ void dispatch_impl(
 {
     EP_STATIC_ASSERT(kNumVecCores > 0 && kNumMaxTokensPerRank > 0 && kNumHiddenBytes > 0);
     dispatch_body<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores,
-                  kNumUbBytes, kNumRanksPerGroup, kPrequantized, kSmoothInt8, kDedup, kRdma>(
+                  kNumUbBytes, kNumRanksPerGroup, kPrequantized, kSmoothInt8, kDedup, kRdma, kSharedSmooth>(
         x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out, send_counts_out,
         token_type_out, destination_index_out, relay_read_index_out, source_mask_out, source_weights_out,
         input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out, rank_idx,
@@ -3437,13 +3647,14 @@ __global__ __aicore__ void dispatch_impl(
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenBytes, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumUbBytes,
           uint32_t kNumRanksPerGroup,
-          bool kPrequantized, bool kSmoothInt8, bool kDedup, bool kRdma, uint32_t kSkSlot>
+          bool kPrequantized, bool kSmoothInt8, bool kDedup, bool kRdma, bool kSharedSmooth,
+          uint32_t kSkSlot>
 __aicore__ inline void dispatch_impl_sk(const DispatchArgs* args, sk::SkSystemArgs* system_args)
 {
     system_args->SkInit();
     const CoreContext core{uint32_t(system_args->SkGetBlockIdx()), uint32_t(system_args->SkGetNumBlocks())};
     dispatch_body<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores,
-                  kNumUbBytes, kNumRanksPerGroup, kPrequantized, kSmoothInt8, kDedup, kRdma>(
+                  kNumUbBytes, kNumRanksPerGroup, kPrequantized, kSmoothInt8, kDedup, kRdma, kSharedSmooth>(
         args->x, args->expert_ids, args->expert_scales, args->expand_x_out, args->dynamic_scales_out,
         args->expert_token_nums_out, args->send_counts_out, args->token_type_out, args->destination_index_out,
         args->relay_read_index_out, args->source_mask_out, args->source_weights_out, args->input_scales,

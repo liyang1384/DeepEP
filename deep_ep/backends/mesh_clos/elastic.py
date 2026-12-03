@@ -437,14 +437,15 @@ class ElasticBuffer:
             return None
         if smooth is not None:
             # Source-side smooth quantization is BF16-only and cannot be combined
-            # with prequantized FP8 input. The table is replicated on every rank;
-            # the caller owns cross-rank consistency.
+            # with prequantized FP8 input. [E, H] uses one row per expert; [1, H]
+            # shares row 0 and reuses one quantized payload per token. The table
+            # is replicated on every rank; the caller owns cross-rank consistency.
             if hidden.dtype != torch.bfloat16 or scales is not None:
                 return None
             if (
                 not isinstance(smooth, torch.Tensor)
                 or smooth.dtype != torch.float32
-                or tuple(smooth.shape) != (num_experts, h)
+                or tuple(smooth.shape) not in ((1, h), (num_experts, h))
                 or not smooth.is_contiguous()
                 or smooth.device != hidden.device
             ):
@@ -752,7 +753,10 @@ class ElasticBuffer:
         and an existing EP group LL returns exact R rows; otherwise it returns
         P*M*min(K,E/P) capacity rows. Default M resolution is unchanged.
         `smooth` enables low-latency smooth INT8 dispatch for BF16 input: the
-        expanded output becomes int8 with one FP32 dequant scale per row.
+        expanded output becomes int8 with one FP32 dequant scale per row. A
+        `[1, H]` FP32 table is shared by every expert (one quantized payload per
+        token); `[E, H]` keeps a per-expert table. Every rank must supply the
+        same smooth values.
         """
         require_native("ElasticBuffer.dispatch")
         import torch
@@ -816,7 +820,8 @@ class ElasticBuffer:
                     )
                 if smooth is not None:
                     raise NotImplementedError(
-                        "Smooth INT8 dispatch requires the low-latency path and a BF16 [E, H] FP32 smooth table"
+                        "Smooth INT8 dispatch requires the low-latency path and a BF16 [1, H] or [E, H] "
+                        "FP32 smooth table"
                     )
         with runtime.notify_lock:
             error, signature = None, []

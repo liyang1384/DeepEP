@@ -105,18 +105,20 @@ static void launch_dispatch(
     const int& num_hidden_bytes, const int& num_topk,
     const int& num_experts, const int& num_vec_cores, const int& num_ub_bytes,
     const int& num_ranks_per_group, const bool& prequantized,
-    const bool& smooth_int8, const bool& dedup, const bool& rdma,
+    const bool& smooth_int8, const bool& dedup, const bool& rdma, const bool& shared_smooth,
     void* stream) {
     EP_HOST_ASSERT(num_vec_cores > 0 && num_max_tokens_per_rank > 0);
     EP_HOST_ASSERT(num_hidden_bytes > 0 && num_experts > 0 && num_topk > 0);
     EP_HOST_ASSERT(num_ranks > 0 && num_ranks_per_group > 0 && num_ub_bytes > 0);
     EP_HOST_ASSERT(x != nullptr && peer_ptrs != nullptr);
 
-    // Compile. The template list mirrors the device dispatch_impl axes.
-    const std::string shape = std::format("{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}",
+    // Compile. The template list mirrors the device dispatch_impl axes; the
+    // shared Smooth axis is appended after rdma so the two Smooth shapes never
+    // reuse one specialization.
+    const std::string shape = std::format("{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}",
         num_ranks, num_max_tokens_per_rank, num_hidden_bytes, num_topk,
         num_experts, num_vec_cores, num_ub_bytes, num_ranks_per_group,
-        prequantized, smooth_int8, dedup, rdma);
+        prequantized, smooth_int8, dedup, rdma, shared_smooth);
     const std::string call_args =
         "x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out, "
         "send_counts_out, token_type_out, destination_index_out, relay_read_index_out, source_mask_out, "

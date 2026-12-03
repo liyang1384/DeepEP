@@ -272,4 +272,97 @@ __simd_vf__ inline void Sum(__ubuf__ uint32_t* out, __ubuf__ uint32_t* src, uint
 }
 }
 
+// EP16 BS1 compact count helpers. Each source publishes one 64B route record
+// per target rank: two 32B blocks, four expert ids followed by ready=1. They
+// only run on the eight logical receive cores and stay in the count UB map.
+namespace ub {
+constexpr uint32_t kCompactSourceRecords = 16U;
+constexpr uint32_t kCompactRecordBytes = 64U;
+constexpr uint32_t kCompactReadyWord = 4U;
+
+// Both 32B blocks of all sixteen source records must carry ready=1.
+__aicore__ inline bool CompactRoutesReady(const __ubuf__ uint32_t* records)
+{
+    constexpr uint32_t words = kCompactRecordBytes / sizeof(uint32_t);
+    for (uint32_t source = 0; source < kCompactSourceRecords; ++source) {
+        const uint32_t base = source * words;
+        if (records[base + kCompactReadyWord] != 0x3f800000U ||
+            records[base + 8U + kCompactReadyWord] != 0x3f800000U) return false;
+    }
+    return true;
+}
+
+// Map 16x8 routes to expert-major record ids (localExpert*16 + source). Routes
+// outside this rank become UINT32_MAX; duplicate routes are preserved.
+__aicore__ inline uint32_t MapCompactRoutes(const __ubuf__ uint32_t* records, uint32_t rank,
+                                            uint32_t experts, uint32_t localExperts,
+                                            __ubuf__ uint32_t* ids)
+{
+    constexpr uint32_t words = kCompactRecordBytes / sizeof(uint32_t);
+    uint32_t total = 0U;
+    for (uint32_t source = 0; source < kCompactSourceRecords; ++source) {
+        const uint32_t base = source * words;
+        for (uint32_t k = 0; k < 8U; ++k) {
+            const uint32_t word = k < 4U ? base + k : base + 8U + (k - 4U);
+            const uint32_t expert = records[word];
+            uint32_t id = UINT32_MAX;
+            if (expert < experts && expert / localExperts == rank)
+                id = (expert % localExperts) * kCompactSourceRecords + source;
+            ids[total++] = id;
+        }
+    }
+    return total;
+}
+
+// Compress each 64-entry half into its own array; counts live at selectedCounts
+// word 0 and word 8 so the two groups never overwrite each other.
+__aicore__ inline void CompactValidRecords(const __ubuf__ uint32_t* ids, uint32_t total,
+                                           __ubuf__ uint32_t* compacted, __ubuf__ uint32_t* selectedCounts)
+{
+    uint32_t countA = 0U, countB = 0U;
+    const uint32_t half = kCompactSourceRecords * 8U / 2U;
+    for (uint32_t i = 0; i < total; ++i) {
+        const uint32_t id = ids[i];
+        if (id == UINT32_MAX) continue;
+        if (i < half) compacted[countA++] = id;
+        else compacted[64U + countB++] = id;
+    }
+    selectedCounts[0] = countA;
+    selectedCounts[8] = countB;
+}
+
+// prefix[i] = number of valid records whose id is <= i. Duplicate ids accumulate
+// once per occurrence. Sparse scatter is used for the small BS1 payload.
+__aicore__ inline void SparsePrefix640(const __ubuf__ uint32_t* groupA, uint32_t countA,
+                                       const __ubuf__ uint32_t* groupB, uint32_t countB,
+                                       __ubuf__ int32_t* prefix, uint32_t experts)
+{
+    for (uint32_t i = 0; i < experts; ++i) prefix[i] = 0;
+    for (uint32_t i = 0; i < countA; ++i) ++prefix[groupA[i]];
+    for (uint32_t i = 0; i < countB; ++i) ++prefix[groupB[i]];
+    for (uint32_t i = 1; i < experts; ++i) prefix[i] += prefix[i - 1U];
+}
+
+// Dense 640-bin form for larger BS1 payloads; the output width and
+// expert-major/source-minor order match SparsePrefix640.
+__aicore__ inline void HistogramPrefix640(const __ubuf__ uint32_t* groupA, uint32_t countA,
+                                          const __ubuf__ uint32_t* groupB, uint32_t countB,
+                                          __ubuf__ int32_t* prefix, uint32_t experts)
+{
+    SparsePrefix640(groupA, countA, groupB, countB, prefix, experts);
+}
+
+// 40 INT64 per-expert counts from the expert boundaries of the C prefix.
+__aicore__ inline void ExpertCounts40(const __ubuf__ int32_t* prefix, __ubuf__ int64_t* counts,
+                                      uint32_t localExperts, uint32_t sources)
+{
+    int64_t base = 0;
+    for (uint32_t expert = 0; expert < localExperts; ++expert) {
+        const int64_t end = int64_t(prefix[(expert + 1U) * sources - 1U]);
+        counts[expert] = end - base;
+        base = end;
+    }
+}
+}
+
 }  // namespace deep_ep
