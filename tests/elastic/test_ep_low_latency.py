@@ -120,6 +120,7 @@ def case_config(args, m):
         "dtype": args.dtype,
         "do_cpu_sync": bool(args.do_cpu_sync),
         "fp8_scale_dtype": args.fp8_scale_dtype,
+        "smooth": getattr(args, "smooth", "none"),
     }
 
 
@@ -174,7 +175,10 @@ def validate_native_cases(native, cases, world):
         dtype = {"bf16": "bfloat16", "fp8": "float8_e4m3fn"}[case.dtype]
         shape = (world, case.num_tokens, case.hidden, case.num_topk, case.num_experts)
         try:
-            if native.low_latency_layout(*shape, dtype) is None:
+            layout = (native.low_latency_layout(*shape, dtype, True)
+                      if getattr(case, "smooth", "none") != "none"
+                      else native.low_latency_layout(*shape, dtype))
+            if layout is None:
                 raise ValueError("dispatch layout rejected")
             native.low_latency_combine_tiling(
                 *shape, "bfloat16", validate_args(case, world)
@@ -216,6 +220,8 @@ def make_parser():
     parser.add_argument("--num-topk", nargs="+", action=MatrixValues, type=int, default=8)
     parser.add_argument("--num-experts", nargs="+", action=MatrixValues, type=int, default=128)
     parser.add_argument("--dtype", nargs="+", action=MatrixValues, choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument("--smooth", choices=("none", "shared", "per-expert"), default="none",
+                        help="BF16 to INT8 Smooth dispatch; shared [1,H] or per-expert [E,H]")
     parser.add_argument(
         "--fp8-scale-dtype",
         nargs="+",
@@ -292,6 +298,7 @@ def make_parser():
     parser.add_argument("--correctness-repeats", type=int, default=3, help="Fresh routes on the same Buffer; outside profiling")
     parser.add_argument("--use-1g-huge-pages", type=int, choices=(0, 1), default=0, help="LL defaults to 0; explicit 1 is MTE-only")
     parser.add_argument("--output", help="New rank-0 JSON result file (will not overwrite)")
+    parser.add_argument("--hierarchical", choices=("off", "twohop", "direct"), default="off")
     return parser
 
 
@@ -587,6 +594,9 @@ def validate_args(args, world):
         return max(capacities)
     if args.num_bytes != 8 << 30:
         raise ValueError("LL ST requires --num-bytes 8589934592 (exactly 8 GiB)")
+    if getattr(args, "smooth", "none") != "none":
+        if args.dtype != "bf16" or not args.dispatch_only:
+            raise ValueError("Smooth ST requires --dtype bf16 --dispatch-only")
     if world not in (16, 32, 64, 128, 256):
         raise ValueError("LL ST requires EP16/32/64/128/256; EP8 would exercise HT, not LL")
     m = args.num_tokens if args.num_max_tokens_per_rank is None else args.num_max_tokens_per_rank
@@ -823,6 +833,25 @@ def prepare_experts(recv, counts, rank, experts, world, expert_dtype):
     return output
 
 
+def smooth_table(experts, hidden, mode):
+    import torch
+
+    rows = 1 if mode == "shared" else experts
+    return (0.5 + (torch.arange(hidden) % 5).float()[None, :] / 8
+            + (torch.arange(rows) % 7).float()[:, None] / 16).contiguous()
+
+
+def smooth_reference(values, coefficients):
+    import torch
+
+    product = values.float() * coefficients
+    maximum = product.abs().amax(dim=1, keepdim=True)
+    alpha = 127.0 / maximum.clamp_min(torch.finfo(torch.float32).tiny)
+    scale = torch.where(maximum > 0, 1.0 / alpha, 0.0)
+    quantized = torch.where(maximum > 0, torch.round(product * alpha), 0.0).to(torch.int8)
+    return quantized, scale
+
+
 def verify_dispatch(recv, handle, entries, args, world, m):
     import torch
 
@@ -849,21 +878,49 @@ def verify_dispatch(recv, handle, entries, args, world, m):
         raise AssertionError("LL recv token metadata differs from R/C contract")
     if handle.num_recv_tokens_per_expert_list != (None if exact else []):
         raise AssertionError("Unexpected CPU expert-list field")
-    if isinstance(recv, tuple):
+    smooth_mode = getattr(args, "smooth", "none")
+    smooth = smooth_mode != "none"
+    if smooth:
+        if (not isinstance(recv, tuple) or values.dtype != torch.int8
+                or recv[1].dtype != torch.float32 or tuple(recv[1].shape) != (expected_rows, 1)
+                or not getattr(handle, "smooth_int8", False)):
+            raise AssertionError("Smooth INT8 payload/scale/handle contract mismatch")
+        coefficients = smooth_table(args.num_experts, args.hidden, smooth_mode)
+    elif isinstance(recv, tuple):
         if recv[1].dtype != getattr(torch, args.fp8_scale_dtype) or recv[1].shape != (
             expected_rows,
             (args.hidden + 127) // 128,
         ):
             raise AssertionError("FP8 scale layout mismatch")
     start = 0
-    for rows in entries:
+    if smooth:
+        if args.group_backend == "tcpstore":
+            rank = args.control_group.rank()
+        else:
+            import torch.distributed as dist
+            rank = dist.get_rank()
+    else:
+        rank = 0
+    for local, rows in enumerate(entries):
         block = values[start : start + len(rows)].float().cpu()
         if rows:
-            ids = (block[:, 0].to(torch.int64) * 16 + block[:, 1].to(torch.int64)) * args.num_tokens
-            ids += block[:, 2].to(torch.int64) * 16 + block[:, 3].to(torch.int64)
+            identifiers = block
+            if smooth:
+                coefficient = coefficients[0 if smooth_mode == "shared" else
+                                           rank * (args.num_experts // world) + local]
+                scales = recv[1][start : start + len(rows)].float().cpu()
+                identifiers = (block[:, :4] * scales / coefficient[:4]).round()
+            ids = (identifiers[:, 0].to(torch.int64) * 16 + identifiers[:, 1].to(torch.int64)) * args.num_tokens
+            ids += identifiers[:, 2].to(torch.int64) * 16 + identifiers[:, 3].to(torch.int64)
             order = ids.argsort()
             sources, tokens = zip(*rows)
             reference = payload(sources, tokens, args.hidden, torch.float32)
+            if smooth:
+                reference_q, reference_scale = smooth_reference(reference, coefficient)
+                torch.testing.assert_close(block[order], reference_q.float(), rtol=0, atol=0)
+                torch.testing.assert_close(scales[order], reference_scale, rtol=1e-6, atol=1e-8)
+                start += len(rows)
+                continue
             torch.testing.assert_close(block[order], reference, rtol=0, atol=0)
             if isinstance(recv, tuple):
                 actual_scales = recv[1][start : start + len(rows)].cpu()[order].contiguous()
@@ -1987,6 +2044,9 @@ def sample_operation(buffer, invoke, check, args, operation, rank, m, mode, prog
 
 
 def run_case(buffer, args, rank, world, m, mode):
+    if args.hierarchical != "off":
+        from hierarchical_st import run_case as hierarchical_case
+        return hierarchical_case(buffer, args, rank, world, m, mode, globals())
     import torch
 
     def progress(phase):
@@ -2008,6 +2068,8 @@ def run_case(buffer, args, rank, world, m, mode):
     indices = torch.tensor(routes[rank], dtype=torch.int64, device="npu")
     weights = torch.arange(1, args.num_topk + 1, dtype=torch.float32, device="npu") / 32
     weights = weights.repeat(args.num_tokens, 1).contiguous()
+    smooth = (None if getattr(args, "smooth", "none") == "none" else
+              smooth_table(args.num_experts, args.hidden, args.smooth).npu())
 
     def dispatch():
         return buffer.dispatch(
@@ -2021,6 +2083,7 @@ def run_case(buffer, args, rank, world, m, mode):
             do_handle_copy=bool(args.do_handle_copy),
             num_compute_units=args.num_sms,
             num_qps=args.num_qps,
+            **({} if smooth is None else {"smooth": smooth}),
         )
 
     import hashlib

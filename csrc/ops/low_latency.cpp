@@ -161,6 +161,7 @@ extern "C" uint32_t deepep_ll_reference_profile_schema()
 
 void bind_low_latency(py::module_& module)
 {
+#include "ops/hierarchical_bind.hpp"
     if (deepep_ll_core_protocol_version() != deep_ep::kLlCoreProtocolVersion)
         throw std::runtime_error("LL Host/device core protocol mismatch; rebuild and reinstall the complete wheel");
     module.attr("low_latency_put_route_tag") = deep_ep::kEpServerDedupPutRouteTag;
